@@ -69,7 +69,7 @@
             freetype
             gnutls
             libkrb5
-            unixODBC
+            unixodbc
             SDL2
             vulkan-loader
           ];
