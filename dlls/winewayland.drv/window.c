@@ -446,6 +446,133 @@ static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
     wl_display_flush(process_wayland.wl_display);
 }
 
+/***********************************************************************
+ *           wayland_set_toplevel_scale
+ *
+ * Sets the scale of a toplevel and of everything that is shown as part of it. With
+ * keep_size the size on the screen stays the same, and the window is resized for it if
+ * the compositor insists on it.
+ */
+static void wayland_set_toplevel_scale(HWND hwnd, double scale, BOOL keep_size)
+{
+    struct wayland_client_surface *client;
+    struct wayland_win_data *data, *other;
+    struct wayland_surface *surface;
+    UINT i, count = 0;
+    HWND *list;
+
+    if (!(data = wayland_win_data_get(hwnd))) return;
+    if (!(surface = data->wayland_surface) || !wayland_surface_is_toplevel(surface))
+    {
+        wayland_win_data_release(data);
+        return;
+    }
+    if (surface->window.scale == scale)
+    {
+        wayland_win_data_release(data);
+        return;
+    }
+
+    if (keep_size && !surface->rescale_width)
+        wayland_surface_coords_from_window(surface, surface->window.rect.right - surface->window.rect.left,
+                                           surface->window.rect.bottom - surface->window.rect.top,
+                                           &surface->rescale_width, &surface->rescale_height);
+
+    RB_FOR_EACH_ENTRY(other, &win_data_rb, struct wayland_win_data, entry) count++;
+    list = malloc(count * sizeof(*list));
+    count = 0;
+
+    /* The positions depend on the scale of the parent, set all of them first. */
+    RB_FOR_EACH_ENTRY(other, &win_data_rb, struct wayland_win_data, entry)
+    {
+        if (!(surface = other->wayland_surface) || get_root_data(other) != data) continue;
+        surface->window.scale = scale;
+        if (list) list[count++] = other->hwnd;
+    }
+
+    RB_FOR_EACH_ENTRY(other, &win_data_rb, struct wayland_win_data, entry)
+    {
+        struct wayland_win_data *client_data;
+
+        /* reattach the client surface as its rect has changed */
+        if ((client = other->client_surface) && client->toplevel &&
+            (client_data = wayland_win_data_get_nolock(client->toplevel)) && get_root_data(client_data) == data)
+            wayland_client_surface_attach(client, client->toplevel);
+
+        if (other == data || !(surface = other->wayland_surface) || get_root_data(other) != data) continue;
+        wayland_win_data_update_wayland_state(other);
+        if (surface->content_width) wl_surface_commit(surface->wl_surface);
+    }
+
+    wayland_win_data_release(data);
+
+    if (keep_size) NtUserPostMessage(hwnd, WM_WAYLAND_CONFIGURE, 0, 0);
+    for (i = 0; i < count; i++) NtUserExposeWindowSurface(list[i], 0, NULL, 0);
+    free(list);
+}
+
+/***********************************************************************
+ *           wayland_toplevel_preferred_scale
+ *
+ * The compositor told the scale of a toplevel.
+ */
+void wayland_toplevel_preferred_scale(HWND hwnd, double scale)
+{
+    static const UINT strict = WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN;
+    DWORD style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+    struct wayland_win_data *data;
+    struct wayland_surface *surface;
+    BOOL keep = FALSE;
+
+    if (!(data = wayland_win_data_get(hwnd))) return;
+    if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface))
+    {
+        surface->preferred_scale = scale;
+        if (surface->scale_guessed)
+        {
+            surface->scale_guessed = FALSE;
+            if (surface->content_width && surface->window.scale != scale) surface->scale_guess_wrong = TRUE;
+        }
+        /* An application doesn't expect that a window which can't be resized gets another size, its
+         * contents would be cut off. Leave the scaling to the compositor then. */
+        else if (!(style & WS_THICKFRAME))
+        {
+            if ((surface->current.state | surface->window.state) & strict)
+            {
+                if (!surface->normal_scale) surface->normal_scale = surface->window.scale;
+            }
+            else keep = surface->current.state == WAYLAND_SURFACE_CONFIG_STATE_TILED;
+        }
+    }
+    wayland_win_data_release(data);
+
+    if (!keep) wayland_set_toplevel_scale(hwnd, scale, TRUE);
+}
+
+/***********************************************************************
+ *           wayland_surface_get_state_scale
+ *
+ * Returns the scale that a toplevel should have in a state, or 0 if it's the current one.
+ */
+static double wayland_surface_get_state_scale(struct wayland_surface *surface, UINT state, DWORD style)
+{
+    double scale = 0.0;
+
+    /* These have the size of the monitor, which is only right in its scale. */
+    if (state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
+    {
+        scale = surface->preferred_scale;
+        if (scale && scale != surface->window.scale && !surface->normal_scale)
+            surface->normal_scale = surface->window.scale;
+    }
+    else if (state && surface->normal_scale)
+    {
+        scale = (style & WS_THICKFRAME) ? surface->preferred_scale : surface->normal_scale;
+        surface->normal_scale = 0.0;
+    }
+    return scale == surface->window.scale ? 0.0 : scale;
+}
+
 static BOOL is_managed(HWND hwnd)
 {
     struct wayland_win_data *data = wayland_win_data_get(hwnd);
@@ -827,6 +954,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     BOOL had_toplevel, update_parents = FALSE, above = FALSE, expose = FALSE;
     HWND owners[MAX_OWNERS];
     UINT owner_count = 0;
+    double scale = 0.0;
 
     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
 
@@ -894,6 +1022,8 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
         if (!had_toplevel) data->xdg_parent = 0;
         update_parents = wayland_win_data_update_xdg_parent(data, owners, owner_count);
         wl_display_flush(process_wayland.wl_display);
+        if (data->wayland_surface->window.state)
+            scale = wayland_surface_get_state_scale(data->wayland_surface, data->wayland_surface->window.state, 0);
     }
     else if (had_toplevel)
     {
@@ -904,6 +1034,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
 
     wayland_win_data_release(data);
 
+    if (scale) wayland_set_toplevel_scale(hwnd, scale, FALSE);
     if (update_parents) NtUserPostMessage(hwnd, WM_WAYLAND_UPDATE_XDG_PARENTS, 0, 0);
     if (expose) NtUserExposeWindowSurface(hwnd, 0, NULL, 0);
 }
@@ -938,7 +1069,10 @@ static void wayland_configure_window(HWND hwnd)
     BOOL needs_enter_size_move = FALSE;
     BOOL needs_exit_size_move = FALSE;
     BOOL restoring_from_minimize = FALSE;
+    BOOL map_again;
+    struct wayland_surface_config *conf;
     struct wayland_win_data *data;
+    double scale;
     RECT rect;
 
     if (!(data = wayland_win_data_get(hwnd))) return;
@@ -961,11 +1095,65 @@ static void wayland_configure_window(HWND hwnd)
         return;
     }
 
+    if (surface->requested.serial) conf = &surface->requested;
+    else if (surface->processing.serial) conf = &surface->processing;
+    else conf = &surface->current;
+    state = conf->state;
+    width = surface->rescale_width;
+    height = surface->rescale_height;
+    map_again = surface->scale_guess_wrong && state == WAYLAND_SURFACE_CONFIG_STATE_TILED &&
+                conf->width == width && conf->height == height;
+
+    /* After a wrong guess wait for a config that depends on the size we had. */
+    if (conf->width || state || !surface->scale_guess_wrong)
+    {
+        surface->scale_guess_wrong = FALSE;
+        surface->rescale_width = surface->rescale_height = 0;
+    }
+
+    /* The compositor wants the size that the window got from a wrong guess of the scale. It isn't
+     * the size the application asked for, so show the window as a new one with the right scale. */
+    if (map_again)
+    {
+        TRACE("hwnd=%p mapping again with scale %lf\n", hwnd, surface->window.scale);
+        wayland_win_data_clear_popups(data);
+        wayland_surface_clear_role(surface);
+        wayland_win_data_release(data);
+        update_window_role(hwnd);
+        return;
+    }
+
     if (!surface->requested.serial)
     {
+        /* The compositor doesn't have to send the size that it wants again for a new scale. */
+        if (width && height && state && !surface->window.minimized)
+        {
+            wayland_surface_coords_to_window(surface, width, height, &window_width, &window_height);
+            SetRect(&rect, 0, 0, window_width, window_height);
+            OffsetRect(&rect, data->rects.visible.left, data->rects.visible.top);
+            rect = window_rect_from_visible(&data->rects, rect);
+            wayland_win_data_release(data);
+            TRACE("hwnd=%p size=%dx%d in the new scale\n", hwnd, width, height);
+            NtUserSetRawWindowPos(hwnd, rect, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER |
+                                  SWP_NOMOVE | SWP_NOSENDCHANGING, FALSE);
+            return;
+        }
         TRACE("requested configure event already handled, returning\n");
         wayland_win_data_release(data);
         return;
+    }
+
+    /* Set the scale first, the size depends on it. */
+    if ((scale = wayland_surface_get_state_scale(surface, state, NtUserGetWindowLongW(hwnd, GWL_STYLE))))
+    {
+        wayland_win_data_release(data);
+        wayland_set_toplevel_scale(hwnd, scale, FALSE);
+        if (!(data = wayland_win_data_get(hwnd))) return;
+        if (!(surface = data->wayland_surface) || !wayland_surface_is_toplevel(surface) || !surface->requested.serial)
+        {
+            wayland_win_data_release(data);
+            return;
+        }
     }
 
     surface->processing = surface->requested;
@@ -1014,8 +1202,10 @@ static void wayland_configure_window(HWND hwnd)
     /* If the window is already fullscreen and its size is compatible with what
      * the compositor is requesting, don't force a resize, since some applications
      * are very insistent on a particular fullscreen size (which may not match
-     * the monitor size). */
+     * the monitor size). But do it if the compositor ends the fullscreen state. */
     if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+        ((state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) ||
+         !(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) &&
         wayland_surface_config_is_compatible(&surface->processing,
                                              window_surf_width, window_surf_height,
                                              surface->window.state))

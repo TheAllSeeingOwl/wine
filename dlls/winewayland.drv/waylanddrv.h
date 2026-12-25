@@ -278,6 +278,14 @@ struct wayland_surface
     struct wl_surface *wl_surface;
     struct wp_viewport *wp_viewport;
     struct wp_fractional_scale_v1 *wp_fractional_scale_v1;
+    /* The scale that the compositor told, window.scale may be another one. */
+    double preferred_scale;
+    /* The scale that a window which can't be resized goes back to after being maximized or fullscreen. */
+    double normal_scale;
+    /* The size of the toplevel before its scale changed, until the window is resized. */
+    int rescale_width, rescale_height;
+    BOOL scale_guessed; /* the compositor hasn't told the scale yet */
+    BOOL scale_guess_wrong;
     struct wayland_shm_buffer *small_icon_buffer;
     struct wayland_shm_buffer *big_icon_buffer;
 
@@ -427,6 +435,7 @@ struct wayland_win_data *wayland_win_data_get(HWND hwnd);
 struct wayland_win_data *wayland_win_data_get_nolock(HWND hwnd);
 void wayland_win_data_clear_popups(struct wayland_win_data *data);
 void wayland_win_data_release(struct wayland_win_data *data);
+void wayland_toplevel_preferred_scale(HWND hwnd, double scale);
 
 struct wayland_client_surface *get_client_surface(HWND hwnd);
 void set_client_surface(HWND hwnd, struct wayland_client_surface *client);

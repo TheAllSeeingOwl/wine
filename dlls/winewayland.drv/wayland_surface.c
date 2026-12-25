@@ -208,43 +208,17 @@ void wp_fractional_scale_handle_scale(void* user_data,
                                       struct wp_fractional_scale_v1 *fractional_scale_v1,
                                       uint32_t scale_fixed)
 {
-    struct wayland_win_data *data, *parent_data;
-    struct wayland_client_surface *client;
-    struct wayland_surface *surface;
+    struct wayland_win_data *data;
     double scale = scale_fixed / 120.0;
     HWND hwnd = user_data;
 
     TRACE("hwnd=%p scale=%lf\n", hwnd, scale);
 
     if (!(data = wayland_win_data_get(hwnd))) return;
-    if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface)) last_toplevel_scale = scale;
-    if (!surface || scale == surface->window.scale)
-    {
-        wayland_win_data_release(data);
-        return;
-    }
-
-    surface->window.scale = scale;
-
-    /* reattach the client surface as its rect has changed */
-    if ((client = data->client_surface))
-        wayland_client_surface_attach(client, client->toplevel);
-
-    /* the subsurface rect has changed */
-    if (surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE)
-    {
-        surface->processing.serial = 1;
-        surface->processing.processed = TRUE;
-    }
-    else if (wayland_surface_is_popup(surface) &&
-             (parent_data = wayland_win_data_get_nolock(surface->toplevel_hwnd)) && parent_data->wayland_surface)
-    {
-        wayland_surface_update_popup_position(surface, parent_data->wayland_surface);
-    }
-
+    last_toplevel_scale = scale;
     wayland_win_data_release(data);
 
-    NtUserExposeWindowSurface(hwnd, 0, NULL, 0);
+    wayland_toplevel_preferred_scale(hwnd, scale);
 }
 
 static const struct wp_fractional_scale_v1_listener wp_fractional_scale_listener =
@@ -387,6 +361,8 @@ static double wayland_guess_toplevel_scale(void)
     return scale ? scale : 1.0;
 }
 
+/* Only for toplevels. Subsurfaces and popups are positioned relative to their toplevel and always
+ * use its scale, the compositor may tell another one if they are on another output. */
 static void wayland_surface_init_fractional_scale(struct wayland_surface *surface,
                                                   double initial_scale)
 {
@@ -510,6 +486,7 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
     wayland_surface_assign_icon(surface);
 
     wayland_surface_init_fractional_scale(surface, wayland_guess_toplevel_scale());
+    surface->scale_guessed = TRUE;
 
     wl_surface_commit(surface->wl_surface);
     wl_display_flush(process_wayland.wl_display);
@@ -547,7 +524,7 @@ void wayland_surface_make_subsurface(struct wayland_surface *surface,
         goto err;
     }
 
-    wayland_surface_init_fractional_scale(surface, parent->window.scale);
+    surface->window.scale = parent->window.scale;
 
     surface->role = WAYLAND_SURFACE_ROLE_SUBSURFACE;
     surface->toplevel_hwnd = parent->hwnd;
@@ -654,7 +631,7 @@ void wayland_surface_make_popup(struct wayland_surface *surface,
     if (!surface->xdg_surface) goto err;
     xdg_surface_add_listener(surface->xdg_surface, &xdg_surface_listener, surface->hwnd);
 
-    wayland_surface_init_fractional_scale(surface, parent->window.scale);
+    surface->window.scale = parent->window.scale;
 
     wayland_surface_get_popup_rect(surface, parent, &surface->popup_rect);
     if (!(positioner = wayland_surface_create_positioner(surface, parent))) goto err;
@@ -709,6 +686,9 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
         wp_fractional_scale_v1_destroy(surface->wp_fractional_scale_v1);
         surface->wp_fractional_scale_v1 = NULL;
     }
+    surface->preferred_scale = surface->normal_scale = 0.0;
+    surface->rescale_width = surface->rescale_height = 0;
+    surface->scale_guessed = surface->scale_guess_wrong = FALSE;
 
     switch (surface->role)
     {
