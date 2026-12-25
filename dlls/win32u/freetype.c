@@ -142,6 +142,8 @@ MAKE_FUNCPTR(FcPatternGetBool);
 MAKE_FUNCPTR(FcPatternGetInteger);
 MAKE_FUNCPTR(FcPatternGetString);
 MAKE_FUNCPTR(FcConfigGetFontDirs);
+MAKE_FUNCPTR(FcConfigGetConfigDirs);
+MAKE_FUNCPTR(FcConfigGetConfigFiles);
 MAKE_FUNCPTR(FcConfigGetCurrent);
 MAKE_FUNCPTR(FcCacheCopySet);
 MAKE_FUNCPTR(FcCacheNumSubdir);
@@ -917,6 +919,16 @@ static struct unix_face *unix_face_create( const char *unix_name, void *data_ptr
         if (data_ptr == MAP_FAILED) return NULL;
     }
 
+    /* FreeType unpacks web fonts, but they are not among the formats AddFontResource() takes, and
+     * dwrite cannot open them. Host fonts also come back through the Fonts key, so don't only
+     * check for ADDFONT_EXTERNAL_FONT. */
+    if (unix_name && data_size >= 4 && (!memcmp( data_ptr, "wOFF", 4 ) || !memcmp( data_ptr, "wOF2", 4 )))
+    {
+        TRACE( "ignoring web font %s\n", debugstr_a(unix_name) );
+        This = NULL;
+        goto done;
+    }
+
     if (!(This = calloc( 1, sizeof(*This) ))) goto done;
 
     if (opentype_get_ttc_sfnt_v1( data_ptr, data_size, face_index, &face_count, &ttc_sfnt_v1 ) &&
@@ -1145,6 +1157,7 @@ static BOOL ReadFontDir(const char *dirname, BOOL external_fonts)
 #ifdef SONAME_LIBFONTCONFIG
 
 static BOOL fontconfig_enabled;
+static pthread_once_t fontconfig_once = PTHREAD_ONCE_INIT;
 static FcPattern *pattern_serif;
 static FcPattern *pattern_fixed;
 static FcPattern *pattern_sans;
@@ -1274,6 +1287,8 @@ static void init_fontconfig(void)
     LOAD_FUNCPTR(FcStrSetDestroy);
     LOAD_FUNCPTR(FcStrSetMember);
 #undef LOAD_FUNCPTR
+    pFcConfigGetConfigDirs = dlsym( fc_handle, "FcConfigGetConfigDirs" );
+    pFcConfigGetConfigFiles = dlsym( fc_handle, "FcConfigGetConfigFiles" );
 
     if (pFcInit())
     {
@@ -1311,6 +1326,7 @@ static void fontconfig_add_fonts_from_dir_list( FcConfig *config, FcStrList *dir
         if (pFcStrSetMember( done_set, dir )) continue;
 
         TRACE( "adding fonts from %s\n", dir );
+        add_font_list_dependency( (const char *)dir );
         if (!(cache = pFcDirCacheRead( dir, FcFalse, config ))) continue;
 
         if (!(font_set = pFcCacheCopySet( cache ))) goto done;
@@ -1340,6 +1356,32 @@ done:
     if (cache) pFcDirCacheUnload( cache );
 }
 
+/* what else decides which fonts fontconfig knows: its configuration, and directories that may appear later */
+static void add_fontconfig_dependencies( FcConfig *config )
+{
+    char path[PATH_MAX], *end;
+    const FcChar8 *name;
+    FcStrList *list;
+
+    if (pFcConfigGetConfigDirs && (list = pFcConfigGetConfigDirs( config )))
+    {
+        while ((name = pFcStrListNext( list ))) add_font_list_dependency( (const char *)name );
+        pFcStrListDone( list );
+    }
+    if (pFcConfigGetConfigFiles && (list = pFcConfigGetConfigFiles( config )))
+    {
+        while ((name = pFcStrListNext( list )))
+        {
+            add_font_list_dependency( (const char *)name );
+            snprintf( path, sizeof(path), "%s", (const char *)name );
+            if (!(end = strrchr( path, '/' )) || end == path) continue;
+            *end = 0;
+            add_font_list_dependency( path );
+        }
+        pFcStrListDone( list );
+    }
+}
+
 static void load_fontconfig_fonts( void )
 {
     FcStrList *dir_list = NULL;
@@ -1348,6 +1390,7 @@ static void load_fontconfig_fonts( void )
 
     if (!fontconfig_enabled) return;
     if (!(config = pFcConfigGetCurrent())) goto done;
+    add_fontconfig_dependencies( config );
     if (!(done_set = pFcStrSetCreate())) goto done;
     if (!(dir_list = pFcConfigGetFontDirs( config ))) goto done;
 
@@ -1572,8 +1615,6 @@ static int calc_ppem_for_height(FT_Face ft_face, int height)
 
     pOS2 = pFT_Get_Sfnt_Table(ft_face, ft_sfnt_os2);
     pHori = pFT_Get_Sfnt_Table(ft_face, ft_sfnt_hhea);
-
-    if(height == 0) height = 16;
 
     /* Calc. height of EM square:
      *
@@ -2018,6 +2059,9 @@ static BOOL fontconfig_enum_family_fallbacks( UINT pitch_and_family, int index,
     char *str;
     DWORD len;
 
+    pthread_once( &fontconfig_once, init_fontconfig );
+    if (!fontconfig_enabled) return FALSE;
+
     if ((pitch_and_family & FIXED_PITCH) || (pitch_and_family & 0xf0) == FF_MODERN) pat = create_family_pattern( "monospace", &pattern_fixed );
     else if ((pitch_and_family & 0xf0) == FF_ROMAN) pat = create_family_pattern( "serif", &pattern_serif );
     else pat = create_family_pattern( "sans", &pattern_sans );
@@ -2100,9 +2144,12 @@ static BOOL freetype_load_font( struct gdi_font *font )
 
     if (font->scalable)
     {
+        /* the default is an em height of 16 pixels, whatever the mapping mode */
+        int lf_height = font->lf.lfHeight ? font->lf.lfHeight : -16;
+
         /* load the VDMX table if we have one */
-        font->ppem = load_VDMX( font, font->lf.lfHeight );
-        if (font->ppem == 0) font->ppem = calc_ppem_for_height( ft_face, font->lf.lfHeight );
+        font->ppem = load_VDMX( font, lf_height );
+        if (font->ppem == 0) font->ppem = calc_ppem_for_height( ft_face, lf_height );
         TRACE( "height %d => ppem %d\n", font->lf.lfHeight, font->ppem );
         height = font->ppem;
         font->ttc_item_offset = get_ttc_offset( ft_face, font->face_index );
@@ -3929,9 +3976,26 @@ static UINT freetype_get_kerning_pairs( struct gdi_font *font, KERNINGPAIR **pai
     return count;
 }
 
+/* fontconfig is only started when something is asked of it: that takes several milliseconds, and a process
+ * that takes over the font list of another one does not need it */
+static UINT freetype_get_default_aa_flags(void)
+{
+#ifdef SONAME_LIBFONTCONFIG
+    pthread_once( &fontconfig_once, init_fontconfig );
+#endif
+    return default_aa_flags;
+}
+
+static void freetype_set_default_aa_flags( UINT flags )
+{
+    default_aa_flags = flags;
+}
+
 static const struct font_backend_funcs font_funcs =
 {
     freetype_load_fonts,
+    freetype_get_default_aa_flags,
+    freetype_set_default_aa_flags,
     fontconfig_enum_family_fallbacks,
     freetype_add_font,
     freetype_add_mem_font,
@@ -3952,9 +4016,6 @@ static const struct font_backend_funcs font_funcs =
 const struct font_backend_funcs *init_freetype_lib(void)
 {
     if (!init_freetype()) return NULL;
-#ifdef SONAME_LIBFONTCONFIG
-    init_fontconfig();
-#endif
     NtQueryDefaultLocale( FALSE, &system_lcid );
     return &font_funcs;
 }

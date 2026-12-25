@@ -2823,6 +2823,12 @@ GLuint wined3d_context_gl_allocate_vram_chunk_buffer(struct wined3d_context_gl *
     wined3d_context_gl_bind_bo(context_gl, binding, id);
 
     flags = wined3d_device_gl_get_memory_type_flags(pool) | GL_DYNAMIC_STORAGE_BIT;
+    /* Reading such a buffer back is about 100 times slower without the flag.
+     * Before D3D10 a dynamic buffer can be mapped without DISCARD and
+     * NOOVERWRITE, and that may need its contents. */
+    if ((gl_info->quirks & WINED3D_QUIRK_SLOW_CLIENT_STORAGE) && !(flags & GL_MAP_READ_BIT)
+            && context_gl->c.device->cs->c.state->feature_level >= WINED3D_FEATURE_LEVEL_10)
+        flags &= ~GL_CLIENT_STORAGE_BIT;
     if (flags & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT))
         flags |= GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
     GL_EXTCALL(glBufferStorage(binding, size, NULL, flags));
@@ -3134,7 +3140,8 @@ static void wined3d_bo_gl_unmap(struct wined3d_bo_gl *bo, struct wined3d_context
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
 
     if (context_gl->c.d3d_info->persistent_map
-            && context_gl->c.device->adapter->mapped_size <= MAX_PERSISTENT_MAPPED_BYTES)
+            && ((gl_info->quirks & WINED3D_QUIRK_UNMAP_KEEPS_ADDRESS)
+            || context_gl->c.device->adapter->mapped_size <= MAX_PERSISTENT_MAPPED_BYTES))
     {
         TRACE("Not unmapping BO %p.\n", bo);
         return;

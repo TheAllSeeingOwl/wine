@@ -4293,7 +4293,7 @@ struct set_foreground_window_request
     struct request_header __header;
     user_handle_t  handle;
     int            internal;
-    char __pad_20[4];
+    unsigned int   flags;
 };
 struct set_foreground_window_reply
 {
@@ -4302,6 +4302,21 @@ struct set_foreground_window_reply
     int            send_msg_old;
     int            send_msg_new;
     char __pad_20[4];
+};
+#define SET_FOREGROUND_FOCUS    0x01
+#define SET_FOREGROUND_CONFIRM  0x02
+#define SET_FOREGROUND_ACTIVE   0x04
+
+
+
+struct allow_set_foreground_request
+{
+    struct request_header __header;
+    process_id_t   pid;
+};
+struct allow_set_foreground_reply
+{
+    struct reply_header __header;
 };
 
 
@@ -6219,6 +6234,21 @@ struct set_process_dpi_awareness_reply
 };
 
 
+
+struct get_file_users_request
+{
+    struct request_header __header;
+    obj_handle_t   handle;
+};
+struct get_file_users_reply
+{
+    struct reply_header __header;
+    data_size_t    count;
+    /* VARARG(pids,uints); */
+    char __pad_12[4];
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -6414,6 +6444,7 @@ enum request
     REQ_get_key_state,
     REQ_set_key_state,
     REQ_set_foreground_window,
+    REQ_allow_set_foreground,
     REQ_set_focus_window,
     REQ_set_active_window,
     REQ_set_capture_window,
@@ -6530,6 +6561,7 @@ enum request
     REQ_d3dkmt_mutex_acquire,
     REQ_d3dkmt_mutex_release,
     REQ_set_process_dpi_awareness,
+    REQ_get_file_users,
     REQ_NB_REQUESTS
 };
 
@@ -6730,6 +6762,7 @@ union generic_request
     struct get_key_state_request get_key_state_request;
     struct set_key_state_request set_key_state_request;
     struct set_foreground_window_request set_foreground_window_request;
+    struct allow_set_foreground_request allow_set_foreground_request;
     struct set_focus_window_request set_focus_window_request;
     struct set_active_window_request set_active_window_request;
     struct set_capture_window_request set_capture_window_request;
@@ -6846,6 +6879,7 @@ union generic_request
     struct d3dkmt_mutex_acquire_request d3dkmt_mutex_acquire_request;
     struct d3dkmt_mutex_release_request d3dkmt_mutex_release_request;
     struct set_process_dpi_awareness_request set_process_dpi_awareness_request;
+    struct get_file_users_request get_file_users_request;
 };
 union generic_reply
 {
@@ -7044,6 +7078,7 @@ union generic_reply
     struct get_key_state_reply get_key_state_reply;
     struct set_key_state_reply set_key_state_reply;
     struct set_foreground_window_reply set_foreground_window_reply;
+    struct allow_set_foreground_reply allow_set_foreground_reply;
     struct set_focus_window_reply set_focus_window_reply;
     struct set_active_window_reply set_active_window_reply;
     struct set_capture_window_reply set_capture_window_reply;
@@ -7160,8 +7195,9 @@ union generic_reply
     struct d3dkmt_mutex_acquire_reply d3dkmt_mutex_acquire_reply;
     struct d3dkmt_mutex_release_reply d3dkmt_mutex_release_reply;
     struct set_process_dpi_awareness_reply set_process_dpi_awareness_reply;
+    struct get_file_users_reply get_file_users_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 936
+#define SERVER_PROTOCOL_VERSION 940
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

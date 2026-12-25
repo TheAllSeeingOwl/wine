@@ -2241,6 +2241,7 @@ static void dump_set_foreground_window_request( const struct set_foreground_wind
 {
     fprintf( stderr, " handle=%08x", req->handle );
     fprintf( stderr, ", internal=%d", req->internal );
+    fprintf( stderr, ", flags=%08x", req->flags );
 }
 
 static void dump_set_foreground_window_reply( const struct set_foreground_window_reply *req )
@@ -2248,6 +2249,11 @@ static void dump_set_foreground_window_reply( const struct set_foreground_window
     fprintf( stderr, " previous=%08x", req->previous );
     fprintf( stderr, ", send_msg_old=%d", req->send_msg_old );
     fprintf( stderr, ", send_msg_new=%d", req->send_msg_new );
+}
+
+static void dump_allow_set_foreground_request( const struct allow_set_foreground_request *req )
+{
+    fprintf( stderr, " pid=%04x", req->pid );
 }
 
 static void dump_set_focus_window_request( const struct set_focus_window_request *req )
@@ -3544,6 +3550,17 @@ static void dump_set_process_dpi_awareness_request( const struct set_process_dpi
     fprintf( stderr, " dpi_context=%08x", req->dpi_context );
 }
 
+static void dump_get_file_users_request( const struct get_file_users_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_get_file_users_reply( const struct get_file_users_reply *req )
+{
+    fprintf( stderr, " count=%u", req->count );
+    dump_varargs_uints( ", pids=", cur_size );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -3741,6 +3758,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_key_state_request,
     (dump_func)dump_set_key_state_request,
     (dump_func)dump_set_foreground_window_request,
+    (dump_func)dump_allow_set_foreground_request,
     (dump_func)dump_set_focus_window_request,
     (dump_func)dump_set_active_window_request,
     (dump_func)dump_set_capture_window_request,
@@ -3857,6 +3875,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_d3dkmt_mutex_acquire_request,
     (dump_func)dump_d3dkmt_mutex_release_request,
     (dump_func)dump_set_process_dpi_awareness_request,
+    (dump_func)dump_get_file_users_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4054,6 +4073,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_key_state_reply,
     NULL,
     (dump_func)dump_set_foreground_window_reply,
+    NULL,
     (dump_func)dump_set_focus_window_reply,
     (dump_func)dump_set_active_window_reply,
     (dump_func)dump_set_capture_window_reply,
@@ -4170,6 +4190,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_d3dkmt_mutex_acquire_reply,
     NULL,
     NULL,
+    (dump_func)dump_get_file_users_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4367,6 +4388,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "get_key_state",
     "set_key_state",
     "set_foreground_window",
+    "allow_set_foreground",
     "set_focus_window",
     "set_active_window",
     "set_capture_window",
@@ -4483,6 +4505,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "d3dkmt_mutex_acquire",
     "d3dkmt_mutex_release",
     "set_process_dpi_awareness",
+    "get_file_users",
 };
 
 static const struct
@@ -4616,6 +4639,7 @@ static const struct
     { "PROCESS_IN_JOB",              STATUS_PROCESS_IN_JOB },
     { "PROCESS_IS_TERMINATING",      STATUS_PROCESS_IS_TERMINATING },
     { "PROCESS_NOT_IN_JOB",          STATUS_PROCESS_NOT_IN_JOB },
+    { "RANGE_NOT_LOCKED",            STATUS_RANGE_NOT_LOCKED },
     { "REPARSE_POINT_NOT_RESOLVED",  STATUS_REPARSE_POINT_NOT_RESOLVED },
     { "SECTION_TOO_BIG",             STATUS_SECTION_TOO_BIG },
     { "SEMAPHORE_LIMIT_EXCEEDED",    STATUS_SEMAPHORE_LIMIT_EXCEEDED },

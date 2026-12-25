@@ -889,6 +889,33 @@ TOOLTIPS_TrackHide (const TOOLTIPS_INFO *infoPtr)
 		    SWP_NOZORDER | SWP_HIDEWINDOW | SWP_NOACTIVATE);
 }
 
+/* Hide a tracking tooltip and leave the tracking mode. */
+static void
+TOOLTIPS_StopTracking (TOOLTIPS_INFO *infoPtr)
+{
+    if (!infoPtr->bTrackActive)
+        return;
+
+    TOOLTIPS_TrackHide (infoPtr);
+    infoPtr->bTrackActive = FALSE;
+    infoPtr->nTrackTool = -1;
+}
+
+/* Show a tracking tooltip with the text its tool has now; without a text the tracking ends. */
+static void
+TOOLTIPS_UpdateTracking (TOOLTIPS_INFO *infoPtr)
+{
+    if (infoPtr->nTrackTool == -1)
+        return;
+
+    TOOLTIPS_GetTipText (infoPtr, infoPtr->nTrackTool, infoPtr->szTipText);
+
+    if (infoPtr->szTipText[0] == 0)
+        TOOLTIPS_StopTracking (infoPtr);
+    else
+        TOOLTIPS_Show (infoPtr, TRUE);
+}
+
 /* Structure layout is the same for TTTOOLINFOW and TTTOOLINFOA,
    this helper is used in both cases. */
 static INT
@@ -1035,6 +1062,9 @@ TOOLTIPS_Activate (TOOLTIPS_INFO *infoPtr, BOOL activate)
 
     if (!(infoPtr->bActive) && (infoPtr->nCurrentTool != -1))
 	TOOLTIPS_Hide (infoPtr);
+
+    if (!infoPtr->bActive)
+        TOOLTIPS_StopTracking (infoPtr);
 
     return 0;
 }
@@ -1204,6 +1234,16 @@ TOOLTIPS_DelToolT (TOOLTIPS_INFO *infoPtr, const TTTOOLINFOW *ti, BOOL isW)
     /* make sure the tooltip has disappeared before deleting it */
     TOOLTIPS_Hide(infoPtr);
 
+    if (infoPtr->nTrackTool == nTool)
+    {
+        TOOLTIPS_StopTracking (infoPtr);
+
+        /* the parent may have changed the tools while it handled TTN_POP */
+        nTool = TOOLTIPS_GetToolFromInfoT (infoPtr, ti);
+        if (nTool == -1)
+            return 0;
+    }
+
     toolPtr = &infoPtr->tools[nTool];
     TOOLTIPS_FreeToolText (toolPtr);
     TOOLTIPS_ResetSubclass (toolPtr);
@@ -1296,15 +1336,18 @@ TOOLTIPS_GetBubbleSize (const TOOLTIPS_INFO *infoPtr, const TTTOOLINFOW *lpToolI
 static LRESULT
 TOOLTIPS_GetCurrentToolT (const TOOLTIPS_INFO *infoPtr, TTTOOLINFOW *ti, BOOL isW)
 {
+    /* the tool of a tracking tooltip is the current one as well */
+    INT nTool = infoPtr->bTrackActive ? infoPtr->nTrackTool : infoPtr->nCurrentTool;
+
     if (ti) {
         if (ti->cbSize < TTTOOLINFOW_V1_SIZE)
             return FALSE;
 
-        if (infoPtr->nCurrentTool != -1)
-            TOOLTIPS_CopyInfoT (infoPtr, infoPtr->nCurrentTool, ti, isW);
+        if (nTool != -1)
+            TOOLTIPS_CopyInfoT (infoPtr, nTool, ti, isW);
     }
 
-    return infoPtr->nCurrentTool != -1;
+    return nTool != -1;
 }
 
 
@@ -1482,12 +1525,7 @@ TOOLTIPS_Pop (TOOLTIPS_INFO *infoPtr)
     TOOLTIPS_Hide (infoPtr);
 
     /* If the tooltip is in tracking mode, TTM_POP should also hide it. */
-    if (infoPtr->bTrackActive)
-    {
-        TOOLTIPS_TrackHide (infoPtr);
-        infoPtr->bTrackActive = FALSE;
-        infoPtr->nTrackTool = -1;
-    }
+    TOOLTIPS_StopTracking (infoPtr);
 
     return 0;
 }
@@ -1727,6 +1765,8 @@ TOOLTIPS_SetToolInfoT (TOOLTIPS_INFO *infoPtr, const TTTOOLINFOW *ti, BOOL isW)
         else
             TOOLTIPS_Show (infoPtr, FALSE);
     }
+    else if (infoPtr->bTrackActive && infoPtr->nTrackTool == nTool)
+        TOOLTIPS_UpdateTracking (infoPtr);
 
     return 0;
 }
@@ -1741,12 +1781,23 @@ TOOLTIPS_TrackActivate (TOOLTIPS_INFO *infoPtr, BOOL track_activate, const TTTOO
 	if (ti->cbSize < TTTOOLINFOA_V1_SIZE)
 	    return FALSE;
 
+	/* a deactivated tooltip is not shown, also not once it is activated again */
+	if (!infoPtr->bActive) return 0;
+
 	/* activate */
 	infoPtr->nTrackTool = TOOLTIPS_GetToolFromInfoT (infoPtr, (const TTTOOLINFOW*)ti);
 	if (infoPtr->nTrackTool != -1) {
 	    TRACE("activated\n");
 	    infoPtr->bTrackActive = TRUE;
 	    TOOLTIPS_TrackShow (infoPtr);
+
+	    /* a tool without a text is not tracked */
+	    if (infoPtr->szTipText[0] == 0) {
+		if (IsWindowVisible (infoPtr->hwndSelf))
+		    TOOLTIPS_TrackHide (infoPtr);
+		infoPtr->bTrackActive = FALSE;
+		infoPtr->nTrackTool = -1;
+	    }
 	}
     }
     else {
@@ -1812,12 +1863,11 @@ TOOLTIPS_UpdateTipTextT (TOOLTIPS_INFO *infoPtr, const TTTOOLINFOW *ti, BOOL isW
 
     TOOLTIPS_SetToolText(toolPtr, ti->lpszText, isW);
 
-    if(infoPtr->nCurrentTool == -1) return 0;
     /* force repaint */
-    if (infoPtr->bActive)
+    if (infoPtr->bTrackActive)
+	TOOLTIPS_UpdateTracking (infoPtr);
+    else if (infoPtr->nCurrentTool != -1 && infoPtr->bActive)
 	TOOLTIPS_Show (infoPtr, FALSE);
-    else if (infoPtr->bTrackActive)
-	TOOLTIPS_Show (infoPtr, TRUE);
 
     return 0;
 }

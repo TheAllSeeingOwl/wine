@@ -134,6 +134,7 @@ struct ntuser_thread_info
     UINT           default_imc;       /* default input context */
     UINT64         client_imm;        /* client IMM thread info */
     UINT64         wmchar_data;       /* client data for WM_CHAR mappings */
+    UINT           dpi_hosting;       /* DPI_HOSTING_BEHAVIOR of the thread */
 };
 
 static inline struct ntuser_thread_info *NtUserGetThreadInfo(void)
@@ -1132,6 +1133,7 @@ enum
     NtUserCallOneParam_SetThreadDpiAwarenessContext,
     NtUserCallOneParam_D3DKMTOpenAdapterFromGdiDisplayName,
     NtUserCallOneParam_GetAsyncKeyboardState,
+    NtUserCallOneParam_AllowSetForegroundWindow,
     /* temporary exports */
     NtUserGetDeskPattern,
 };
@@ -1317,11 +1319,19 @@ enum
     NtUserGetFullWindowHandle,
     NtUserIsCurrentProcessWindow,
     NtUserIsCurrentThreadWindow,
+    /* last, so that the codes above keep their values */
+    NtUserCallHwnd_SetActiveWindowInternal,
 };
 
 static inline void NtUserActivateOtherWindow( HWND hwnd )
 {
     NtUserCallHwnd( hwnd, NtUserCallHwnd_ActivateOtherWindow );
+}
+
+/* SetActiveWindow() that leaves the foreground where it is */
+static inline HWND NtUserSetActiveWindowInternal( HWND hwnd )
+{
+    return UlongToHandle( NtUserCallHwnd( hwnd, NtUserCallHwnd_SetActiveWindowInternal ));
 }
 
 static inline BOOL NtUserSetForegroundWindowInternal( HWND hwnd )

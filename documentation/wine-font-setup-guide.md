@@ -123,6 +123,28 @@ with its own defaults.
 Neither route covers **Segoe UI** — there is no package and no winetricks verb
 for it. Section 2b describes what depends on it and how `--segoe-from` installs it.
 
+### Consolas
+
+Consolas is not one of the MS Core Fonts, so a prefix with the complete set still
+lacks it. iZotope Neutron 3 and 4 crash while opening their window then, with a read
+at address `0x10` right after a failed lookup of `C:\windows\Fonts\Consolas.ttf`
+(Neutron 3: giang17/wine issue 51; Neutron 4, which goes through the values under the
+`Fonts` key first: WineHQ bug 50847 comment 9). Neutron 5 Elements 5.3.0 opens
+without Consolas.
+
+`wine-font-setup.sh` copies DejaVu Sans Mono to `C:\windows\Fonts\Consolas.ttf`,
+registers it as `Consolas (TrueType)` and adds the family substitute `Consolas` ->
+`DejaVu Sans Mono`. It does nothing when `Consolas (TrueType)` is already registered.
+For the genuine font:
+
+```bash
+WINEPREFIX=~/.wine winetricks consolas
+```
+
+This also works after the stand-in: winetricks points the same value at its own
+`consola.ttf`, and the substitute is consulted only while no Consolas family is
+installed.
+
 ### Debugging font-related plugin crashes
 
 If a plugin fails to initialise with no error message, check for missing fonts:
@@ -197,9 +219,11 @@ chain needs the fallback fonts in the prefix and two registry entries.
 cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ~/.wine/drive_c/windows/Fonts/
 cp /usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf ~/.wine/drive_c/windows/Fonts/
 
-# ... and under the Fonts key (DirectWrite lists its system fonts from there).
-# Without the two values Wine drops the host copies of both faces over the files
-# above, and the family Noto Sans Symbols2 is gone for DirectWrite:
+# ... and under the Fonts key. A build of this branch from 2026-12-17 on lists
+# the files of the Fonts directory in DirectWrite by itself; before that
+# DirectWrite listed its system fonts from the key alone, Wine dropped the host
+# copies of both faces over the files above, and without the two values the
+# family Noto Sans Symbols2 was gone for DirectWrite:
 wine reg add "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts" \
   /v "DejaVuSans (TrueType)" /t REG_SZ /d "DejaVuSans.ttf" /f
 wine reg add "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts" \

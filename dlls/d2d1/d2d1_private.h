@@ -79,7 +79,7 @@ static inline WCHAR *d2d1_private_wcsdup(const WCHAR *src)
 #ifdef D2D1_INIT_GUID
 #include "initguid.h"
 #endif
-#include "dwrite_2.h"
+#include "dwrite_3.h"
 
 enum d2d_brush_type
 {
@@ -88,6 +88,7 @@ enum d2d_brush_type
     D2D_BRUSH_TYPE_RADIAL,
     D2D_BRUSH_TYPE_BITMAP,
     D2D_BRUSH_TYPE_IMAGE,
+    D2D_BRUSH_TYPE_GLYPH_MASK, /* Internal, only as an opacity brush; see d2d_glyph_mask_write_buffer(). */
     D2D_BRUSH_TYPE_COUNT,
 };
 
@@ -99,6 +100,7 @@ enum d2d_shape_type
     D2D_SHAPE_TYPE_TRIANGLE,
     D2D_SHAPE_TYPE_CURVE,
     D2D_SHAPE_TYPE_FILL_AA,
+    D2D_SHAPE_TYPE_GLYPH,
     D2D_SHAPE_TYPE_COUNT,
 };
 
@@ -212,6 +214,11 @@ struct d2d_brush_cb
             BOOL ignore_alpha;
             float source_left, source_top, source_right, source_bottom;
         } bitmap;
+        struct
+        {
+            unsigned int offset, width, height, pitch;
+            float left, top, scale_x, scale_y;
+        } glyph_mask;
     } u;
 };
 
@@ -371,6 +378,26 @@ struct d2d_fill_batch
     BOOL flushing;
 };
 
+/* Consecutive glyph runs drawn with a solid brush: the coverage of all of them
+ * goes up in one piece, and a quad per run carries the place of its coverage and
+ * its colour, so that they are drawn at once and in order. The quads are in target
+ * space; neither the transform nor the antialias mode matters to them. Anything
+ * else that draws or changes the state the quads are drawn with has to flush the
+ * batch first, see d2d_device_context_flush_glyphs(). */
+struct d2d_glyph_vertex;
+
+struct d2d_glyph_batch
+{
+    struct d2d_glyph_vertex *vertices;
+    size_t vertices_size;
+    size_t vertex_count;
+    BYTE *masks;
+    size_t masks_size;
+    size_t mask_bytes;
+    unsigned int plane_count; /* 1, or 3 for ClearType: one plane per colour channel. */
+    BOOL flushing;
+};
+
 /* One coverage mask for all the glyph runs a device context draws, see
  * d2d_device_context_draw_glyph_run_bitmap(). */
 struct d2d_glyph_mask
@@ -381,6 +408,15 @@ struct d2d_glyph_mask
     size_t coverage_size;
     BYTE *data;                   /* The plane as it is uploaded, with a spare column and row. */
     size_t data_size;
+
+    /* The ring buffer the planes go into instead of the bitmap, see
+     * d2d_glyph_mask_write_buffer(). */
+    ID3D11Buffer *buffer;
+    ID3D11ShaderResourceView *buffer_view;
+    struct d2d_brush *buffer_brush;
+    unsigned int buffer_size;
+    unsigned int buffer_used;
+    BOOL no_buffer;
 };
 
 struct d2d_device_context
@@ -471,8 +507,12 @@ struct d2d_device_context
     size_t fill_aa_cells_size, fill_aa_owners_size;
     BYTE *fill_aa_seen;
     size_t fill_aa_seen_size;
+    /* The meshes of the geometry realization being drawn, set for the duration
+     * of DrawGeometryRealization(); see d2d_device_context_fill_aa_expand(). */
+    struct d2d_fill_aa_mesh_cache *fill_aa_mesh_cache;
     struct d2d_line_batch line_batch;
     struct d2d_fill_batch fill_batch;
+    struct d2d_glyph_batch glyph_batch;
     /* Session 6 (C1): persistent scratch rectangle geometry for FillRectangle.
      * Eliminates per-call calloc(struct d2d_geometry) + Release churn (~1.5M
      * allocs/min in Serum2 GUI workload). Reused across FillRectangle calls;
@@ -667,6 +707,12 @@ struct d2d_brush
             D2D1_INTERPOLATION_MODE interpolation_mode;
             D2D1_RECT_F source_rect;
         } image;
+        struct
+        {
+            ID3D11ShaderResourceView *view;
+            unsigned int offset, width, height, pitch;
+            float left, top, scale_x, scale_y;
+        } glyph_mask;
     } u;
 };
 
@@ -775,12 +821,22 @@ struct d2d_bitmap
     ID3D11Resource *resource;
     D3D11_MAPPED_SUBRESOURCE mapped_resource;
     D2D1_SIZE_U pixel_size;
+    /* The size of the texture; smaller than pixel_size when the device could not create a texture of
+     * the full size (d2d_bitmap_create_reduced_texture()). Drawing samples the texture with normalised
+     * coordinates and is unaffected; copies of pixels go through d2d_bitmap_is_reduced(). */
+    D2D1_SIZE_U texture_size;
     D2D1_PIXEL_FORMAT format;
     float dpi_x;
     float dpi_y;
     D2D1_BITMAP_OPTIONS options;
     ID2D1ColorContext *color_context;
 };
+
+static inline BOOL d2d_bitmap_is_reduced(const struct d2d_bitmap *bitmap)
+{
+    return bitmap->texture_size.width != bitmap->pixel_size.width
+            || bitmap->texture_size.height != bitmap->pixel_size.height;
+}
 
 BOOL d2d_dxgi_format_supported(DXGI_FORMAT format);
 HRESULT d2d_bitmap_create(struct d2d_device_context *context, D2D1_SIZE_U size, const void *src_data,
@@ -1020,11 +1076,14 @@ struct d2d_geometry *unsafe_impl_from_ID2D1Geometry(ID2D1Geometry *iface);
 const struct d2d_fill *d2d_geometry_acquire_fill(const struct d2d_geometry *geometry, const D2D1_RECT_F *clip);
 void d2d_geometry_release_fill(const struct d2d_geometry *geometry);
 BOOL d2d_geometry_fill_is_simple(const struct d2d_geometry *geometry);
+BOOL d2d_geometry_fill_is_final(const struct d2d_geometry *geometry);
 const struct d2d_outline *d2d_geometry_acquire_outline(const struct d2d_geometry *geometry);
 void d2d_geometry_release_outline(const struct d2d_geometry *geometry);
 struct d2d_geometry *d2d_geometry_create_dashed_outline(ID2D1Geometry *iface,
         ID2D1StrokeStyle *stroke_style, float unit, const D2D1_MATRIX_3X2_F *metric);
 void d2d_geometry_destroy_dashed_outline(struct d2d_geometry *outline);
+
+struct d2d_fill_aa_mesh_cache;
 
 struct d2d_geometry_realization
 {
@@ -1034,10 +1093,15 @@ struct d2d_geometry_realization
     ID2D1Factory *factory;
     ID2D1Geometry *geometry;
     bool filled;
+    /* The antialiased fill meshes it was drawn with; NULL when not kept. */
+    struct d2d_fill_aa_mesh_cache *mesh_cache;
 
     ID2D1StrokeStyle *stroke_style;
     float stroke_width;
 };
+
+struct d2d_fill_aa_mesh_cache *d2d_fill_aa_mesh_cache_create(void);
+void d2d_fill_aa_mesh_cache_destroy(struct d2d_fill_aa_mesh_cache *cache);
 
 HRESULT d2d_geometry_realization_init(struct d2d_geometry_realization *realization,
         ID2D1Factory *factory, ID2D1Geometry *geometry);
@@ -1056,6 +1120,7 @@ struct d2d_device
 
     ID3D10Blob *precompiled_shape_vs[D2D_SHAPE_TYPE_COUNT];
     ID3D10Blob *precompiled_shape_ps;
+    ID3D10Blob *precompiled_glyph_ps;
     /* Vertex shader feeding custom effect pixel shaders with the Direct2D
      * effect semantics (SV_POSITION, SCENE_POSITION, TEXCOORDn). */
     ID3D10Blob *precompiled_effect_vs;
@@ -1069,6 +1134,7 @@ struct d2d_device
     BOOL shape_resources_ready;
     struct d2d_shape_resources shape_resources[D2D_SHAPE_TYPE_COUNT];
     ID3D11PixelShader *shape_ps;
+    ID3D11PixelShader *glyph_ps;
     /* The full-target quad drawn by Clear(), shared like the shaders: its
      * buffers are DEFAULT with initial data, and wined3d drains the command
      * stream to fill each of them. */
@@ -1142,6 +1208,8 @@ struct d2d_effect_registration
     struct d2d_effect_properties *properties;
 };
 
+struct d2d_text_layout_cache;
+
 struct d2d_factory
 {
     ID2D1Factory7 ID2D1Factory7_iface;
@@ -1160,11 +1228,17 @@ struct d2d_factory
      * d2d_factory_get_precompiled_shaders(). */
     ID3D10Blob *precompiled_shape_vs[D2D_SHAPE_TYPE_COUNT];
     ID3D10Blob *precompiled_shape_ps;
+    ID3D10Blob *precompiled_glyph_ps;
     ID3D10Blob *precompiled_effect_vs;
+
+    /* Layouts of DrawText(), see d2d_factory_get_text_layout(). */
+    struct d2d_text_layout_cache *text_layout_cache;
 
     CRITICAL_SECTION cs;
     D2D1_FACTORY_TYPE factory_type;
 };
+
+void d2d_text_layout_cache_destroy(struct d2d_text_layout_cache *cache);
 
 static inline struct d2d_factory *unsafe_impl_from_ID2D1Factory(ID2D1Factory *iface)
 {

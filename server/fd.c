@@ -1565,7 +1565,7 @@ void unlock_fd( struct fd *fd, file_pos_t start, file_pos_t count )
             return;
         }
     }
-    set_error( STATUS_FILE_LOCK_CONFLICT );
+    set_error( STATUS_RANGE_NOT_LOCKED );
 }
 
 
@@ -2211,6 +2211,12 @@ void set_fd_map_address( struct fd *fd, client_ptr_t addr, mem_size_t size )
 int is_same_file_fd( struct fd *fd1, struct fd *fd2 )
 {
     return fd1->inode == fd2->inode;
+}
+
+/* check if a file descriptor points to a file or directory on disk */
+int is_regular_file_fd( struct fd *fd )
+{
+    return fd->inode != NULL;
 }
 
 /* allow the fd to be cached (can't be reset once set) */

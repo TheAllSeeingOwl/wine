@@ -2629,8 +2629,8 @@ HRESULT wined3d_output_get_gamma_ramp(struct wined3d_output *output, struct wine
 /* With 64 MiB allocator chunks, 128 MiB kept only two chunks mapped; from the
  * third one on every BO was unmapped after use and the next upload went through
  * the CS (issue 561: ~40 000 CS round trips per full redraw in a 32-bit
- * application).  Under WoW64, opengl32 keeps the Vulkan mapping of a buffer
- * until the buffer is destroyed, so an unmap here frees no address space. */
+ * application).  Where an unmap frees no address space the limit is not
+ * applied at all, see WINED3D_QUIRK_UNMAP_KEEPS_ADDRESS. */
 #define MAX_PERSISTENT_MAPPED_BYTES (1024 * 1024 * 1024)
 #endif
 
@@ -4188,6 +4188,14 @@ struct wined3d_swapchain
     unsigned int layer_tex_width;
     unsigned int layer_tex_height;
     BOOL layer_sink;
+
+    /* What a swapchain with a copy swap effect shows in a child window, see
+     * swapchain_gl_prepare_copy_front().  copy_front_fresh: the texture does
+     * not hold the last present. */
+    struct wined3d_texture *copy_front;
+    unsigned int copy_front_width;
+    unsigned int copy_front_height;
+    BOOL copy_front_fresh;
 
     /* The 8-bit sRGB copy the GDI blit reads when the back buffer has no DDI
      * format (a floating-point swapchain), see swapchain_update_gdi_texture(). */

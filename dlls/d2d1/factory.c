@@ -159,12 +159,16 @@ static ULONG STDMETHODCALLTYPE d2d_factory_Release(ID2D1Factory7 *iface)
         }
         if (factory->precompiled_shape_ps)
             ID3D10Blob_Release(factory->precompiled_shape_ps);
+        if (factory->precompiled_glyph_ps)
+            ID3D10Blob_Release(factory->precompiled_glyph_ps);
         if (factory->precompiled_effect_vs)
             ID3D10Blob_Release(factory->precompiled_effect_vs);
         LIST_FOR_EACH_ENTRY_SAFE(reg, reg2, &factory->effects, struct d2d_effect_registration, entry)
         {
             d2d_effect_registration_cleanup(reg);
         }
+        if (factory->text_layout_cache)
+            d2d_text_layout_cache_destroy(factory->text_layout_cache);
         DeleteCriticalSection(&factory->cs);
         free(factory);
     }

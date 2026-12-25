@@ -196,6 +196,8 @@ static HRESULT ShellItem_get_shellfolder(struct shell_item *This, IBindCtx *pbc,
     return ret;
 }
 
+static HRESULT create_shellitemarray(IShellItem **items, DWORD count, IShellItemArray **ret);
+
 static HRESULT WINAPI ShellItem_BindToHandler(IShellItem2 *iface, IBindCtx *pbc,
     REFGUID rbhid, REFIID riid, void **ppvOut)
 {
@@ -235,6 +237,70 @@ static HRESULT WINAPI ShellItem_BindToHandler(IShellItem2 *iface, IBindCtx *pbc,
     {
         return ShellItem_BindToHandler(&This->IShellItem2_iface, pbc, &BHID_SFUIObject,
                                        &IID_IDataObject, ppvOut);
+    }
+    else if (IsEqualGUID(rbhid, &BHID_EnumItems))
+    {
+        /* The children of a folder item, as shell items: what file browsers
+         * built on IShellItem list a folder with. */
+        LPITEMIDLIST *children = NULL, child;
+        IShellItem *none = NULL;
+        IShellItemArray *array;
+        IEnumIDList *enum_idlist;
+        IShellFolder *psf;
+        ULONG count = 0, capacity = 0, fetched, i;
+
+        if (FAILED(ret = ShellItem_get_shellfolder(This, pbc, &psf)))
+            return ret;
+
+        /* Windows lists hidden items here, whatever the setting of the file manager */
+        ret = IShellFolder_EnumObjects(psf, NULL, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS | SHCONTF_INCLUDEHIDDEN,
+                                       &enum_idlist);
+        if (ret == S_OK)
+        {
+            while (IEnumIDList_Next(enum_idlist, 1, &child, &fetched) == S_OK && fetched)
+            {
+                if (count == capacity)
+                {
+                    LPITEMIDLIST *grown;
+                    capacity = capacity ? capacity * 2 : 32;
+                    if (!(grown = realloc(children, capacity * sizeof(*children))))
+                    {
+                        ILFree(child);
+                        ret = E_OUTOFMEMORY;
+                        break;
+                    }
+                    children = grown;
+                }
+                children[count++] = child;
+            }
+            IEnumIDList_Release(enum_idlist);
+        }
+        else if (ret == S_FALSE)
+            ret = S_OK; /* nothing to enumerate */
+
+        if (SUCCEEDED(ret))
+        {
+            /* an empty folder gives an enumerator without items, which SHCreateShellItemArray() refuses */
+            if (count) ret = SHCreateShellItemArray(This->pidl, psf, count, (PCUITEMID_CHILD_ARRAY)children, &array);
+            else ret = create_shellitemarray(&none, 0, &array);
+            if (SUCCEEDED(ret))
+            {
+                IEnumShellItems *enum_items;
+
+                ret = IShellItemArray_EnumItems(array, &enum_items);
+                if (SUCCEEDED(ret))
+                {
+                    ret = IEnumShellItems_QueryInterface(enum_items, riid, ppvOut);
+                    IEnumShellItems_Release(enum_items);
+                }
+                IShellItemArray_Release(array);
+            }
+        }
+
+        for (i = 0; i < count; i++) ILFree(children[i]);
+        free(children);
+        IShellFolder_Release(psf);
+        return ret;
     }
 
     FIXME("Unsupported BHID %s.\n", debugstr_guid(rbhid));
@@ -445,8 +511,24 @@ static HRESULT WINAPI ShellItem2_GetUInt64(IShellItem2 *iface, REFPROPERTYKEY ke
 
 static HRESULT WINAPI ShellItem2_GetBool(IShellItem2 *iface, REFPROPERTYKEY key, BOOL *pf)
 {
+    /* PKEY_Volume_IsRoot; defined here so that propkey.h's declaration needs no definition */
+    static const PROPERTYKEY volume_is_root = {{0x9b174b35,0x40ff,0x11d2,{0xa2,0x7e,0x00,0xc0,0x4f,0xc3,0x08,0x71}}, 10};
     struct shell_item *This = impl_from_IShellItem2(iface);
-    FIXME("Stub: %p (%p, %p)\n", This, key, pf);
+
+    if (!pf) return E_INVALIDARG;
+    *pf = FALSE;
+
+    if (IsEqualGUID(&key->fmtid, &volume_is_root.fmtid) && key->pid == volume_is_root.pid)
+    {
+        WCHAR path[MAX_PATH];
+
+        /* file browsers ask this to tell drives from ordinary folders */
+        if (SHGetPathFromIDListW(This->pidl, path)) *pf = PathIsRootW(path);
+        TRACE("%p Volume_IsRoot -> %d\n", This, *pf);
+        return S_OK;
+    }
+
+    FIXME("Stub: %p ({%s,%lu}, %p)\n", This, debugstr_guid(&key->fmtid), key->pid, pf);
     return E_NOTIMPL;
 }
 

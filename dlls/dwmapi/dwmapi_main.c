@@ -33,6 +33,35 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(dwmapi);
 
+/* A window that asked the DWM for glass or for blur behind it takes its transparency from
+ * the alpha channel of its pixels, independently of any LWA_ALPHA constant opacity set
+ * through SetLayeredWindowAttributes.  Wine has no DWM, so record the request on the window
+ * and let the display driver pick an ARGB visual for it; wined3d looks at it as well. */
+#define DWM_ALPHA_GLASS 1
+#define DWM_ALPHA_BLUR  2
+
+static void set_window_dwm_alpha(HWND hwnd, UINT_PTR request, BOOL enable)
+{
+    static const WCHAR propW[] = L"__wine_dwm_glass";
+    UINT_PTR old = (UINT_PTR)GetPropW(hwnd, propW), new = enable ? old | request : old & ~request;
+    COLORREF key;
+    DWORD flags;
+    BYTE alpha;
+
+    if (new == old)
+        return;
+    if (new)
+        SetPropW(hwnd, propW, (HANDLE)new);
+    else
+        RemovePropW(hwnd, propW);
+
+    /* The driver reads the property when it decides the window visual.
+     * Applications make the request after SetLayeredWindowAttributes, so
+     * re-apply the current attributes to run that decision again. */
+    if (GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags))
+        SetLayeredWindowAttributes(hwnd, key, alpha, flags);
+}
+
 /**********************************************************************
  *           DwmIsCompositionEnabled         (DWMAPI.@)
  */
@@ -70,26 +99,9 @@ HRESULT WINAPI DwmExtendFrameIntoClientArea(HWND hwnd, const MARGINS* margins)
 {
     FIXME("(%p, %p) stub\n", hwnd, margins);
 
-    /* Margins of -1 mean "extend the frame over
-     * the whole client area", i.e. full DWM glass.  On Windows that makes the
-     * window per-pixel alpha capable, independently of any LWA_ALPHA constant
-     * opacity set through SetLayeredWindowAttributes.  Wine has no DWM, so
-     * record the request on the window and let the display driver pick an ARGB
-     * visual for it. */
+    /* Margins of -1 mean "extend the frame over the whole client area", i.e. full DWM glass. */
     if (margins && margins->cxLeftWidth == -1)
-    {
-        COLORREF key;
-        DWORD flags;
-        BYTE alpha;
-
-        SetPropW(hwnd, L"__wine_dwm_glass", (HANDLE)(ULONG_PTR)1);
-
-        /* The driver reads the property when it decides the window visual.
-         * Applications ask for glass after SetLayeredWindowAttributes, so
-         * re-apply the current attributes to run that decision again. */
-        if (GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags))
-            SetLayeredWindowAttributes(hwnd, key, alpha, flags);
-    }
+        set_window_dwm_alpha(hwnd, DWM_ALPHA_GLASS, TRUE);
 
     return S_OK;
 }
@@ -121,7 +133,30 @@ HRESULT WINAPI DwmInvalidateIconicBitmaps(HWND hwnd)
  */
 HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attribute, DWORD size)
 {
+    static const WCHAR dark_modeW[] = L"__wine_dwm_dark_mode";
     static BOOL once;
+
+    switch (attributenum)
+    {
+    case DWMWA_USE_IMMERSIVE_DARK_MODE:
+    case 19: /* DWMWA_USE_IMMERSIVE_DARK_MODE before Windows 10 2004 */
+    {
+        BOOL dark, was_dark = GetPropW(hwnd, dark_modeW) != NULL;
+
+        if (!attribute || size < sizeof(BOOL)) return E_INVALIDARG;
+        if (!IsWindow(hwnd)) return E_HANDLE;
+        dark = *(const BOOL *)attribute != 0;
+        TRACE("(%p) dark mode %d\n", hwnd, dark);
+
+        /* There is no compositor that draws the frame.  win32u draws what an application
+         * that brings its own title bar leaves of it, and takes the colour from this. */
+        if (dark == was_dark) return S_OK;
+        if (dark) SetPropW(hwnd, dark_modeW, (HANDLE)1);
+        else RemovePropW(hwnd, dark_modeW);
+        RedrawWindow(hwnd, NULL, 0, RDW_FRAME | RDW_INVALIDATE | RDW_NOCHILDREN);
+        return S_OK;
+    }
+    }
 
     if (!once++) FIXME("(%p, %lx, %p, %lx) stub\n", hwnd, attributenum, attribute, size);
 
@@ -183,9 +218,21 @@ HRESULT WINAPI DwmGetGraphicsStreamTransformHint(UINT uIndex, MilMatrix3x2D *pTr
  */
 HRESULT WINAPI DwmEnableBlurBehindWindow(HWND hWnd, const DWM_BLURBEHIND *pBlurBuf)
 {
-    FIXME("%p %p\n", hWnd, pBlurBuf);
+    TRACE("%p %p\n", hWnd, pBlurBuf);
 
-    return E_NOTIMPL;
+    if (!pBlurBuf || !(pBlurBuf->dwFlags & (DWM_BB_ENABLE | DWM_BB_BLURREGION | DWM_BB_TRANSITIONONMAXIMIZED)))
+        return E_INVALIDARG;
+    /* top-level windows only */
+    if (!hWnd || GetAncestor(hWnd, GA_PARENT) != GetDesktopWindow())
+        return E_INVALIDARG;
+
+    TRACE("flags %#lx, enable %d, region %p.\n", pBlurBuf->dwFlags, pBlurBuf->fEnable, pBlurBuf->hRgnBlur);
+
+    /* The window becomes transparent where its pixels are; what lies behind it is not blurred. */
+    if (pBlurBuf->dwFlags & DWM_BB_ENABLE)
+        set_window_dwm_alpha(hWnd, DWM_ALPHA_BLUR, pBlurBuf->fEnable);
+
+    return S_OK;
 }
 
 /**********************************************************************

@@ -3124,10 +3124,20 @@ enum coords_relative
 @REQ(set_foreground_window)
     user_handle_t  handle;        /* handle to the foreground window */
     int            internal;      /* foreground change comes from the host */
+    unsigned int   flags;         /* see below */
 @REPLY
     user_handle_t  previous;      /* handle to the previous foreground window */
     int            send_msg_old;  /* whether we have to send a msg to the old window */
     int            send_msg_new;  /* whether we have to send a msg to the new window */
+@END
+#define SET_FOREGROUND_FOCUS    0x01  /* SetFocus() activates the window, the foreground may stay where it is */
+#define SET_FOREGROUND_CONFIRM  0x02  /* only confirm the foreground of the calling thread */
+#define SET_FOREGROUND_ACTIVE   0x04  /* SetActiveWindow(): confirm the foreground of the calling thread, or take it */
+
+
+/* Let another process take the foreground */
+@REQ(allow_set_foreground)
+    process_id_t   pid;           /* process that may take it, ~0 for all */
 @END
 
 /* Set the current thread focus window */
@@ -4311,4 +4321,13 @@ enum inproc_sync_type
 /* Set the process DPI awareness context: windows created while it was unset take it */
 @REQ(set_process_dpi_awareness)
     unsigned int   dpi_context; /* process DPI awareness context */
+@END
+
+
+/* Get the processes that use a file, through a handle or a mapping */
+@REQ(get_file_users)
+    obj_handle_t   handle;     /* handle to the file */
+@REPLY
+    data_size_t    count;      /* number of processes */
+    VARARG(pids,uints);        /* ids of the processes */
 @END

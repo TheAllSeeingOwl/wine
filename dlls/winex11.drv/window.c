@@ -505,8 +505,26 @@ static BOOL is_window_managed( HWND hwnd, UINT swp_flags, BOOL fullscreen )
     if (style & WS_THICKFRAME) return TRUE;
     if (style & WS_POPUP)
     {
-        /* popup with sysmenu == caption are managed */
-        if (style & WS_SYSMENU) return TRUE;
+        /* popup with sysmenu == caption are managed, except tool windows shown without
+         * activation.  JUCE up to 8.0.1 gives every window without a title bar WS_SYSMENU and
+         * shows it with SW_SHOWNA; its popup menus and tooltips are tool windows.  Managed, a
+         * window manager with focus-follows-mouse focuses the menu the pointer enters and then
+         * the window the pointer leaves it for; JUCE closes a menu once the focus is on a
+         * window that is not its own, so a plug-in menu in a host frame closed as soon as the
+         * pointer moved over it and back (wine-dev issue 769, after Mosen333/wine
+         * bf709f42fec).  The decision is taken when the window is created and on every
+         * SetWindowPos() before it is shown, and a managed window stays managed: JUCE makes a
+         * menu topmost only after that, so WS_EX_TOPMOST cannot tell a menu from anything else.
+         * Kept managed are the layered, click-through tool windows that are not topmost: the
+         * drop shadows JUCE puts around a main window live as long as that window, and
+         * unmanaged they would stay on every desktop and above every window. */
+        if (style & WS_SYSMENU)
+        {
+            ex_style = NtUserGetWindowLongW( hwnd, GWL_EXSTYLE );
+            if (!(ex_style & WS_EX_TOOLWINDOW)) return TRUE;
+            if ((ex_style & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST)) ==
+                (WS_EX_LAYERED | WS_EX_TRANSPARENT)) return TRUE;
+        }
         /* full-screen popup windows are managed */
         if (fullscreen) return TRUE;
     }
@@ -1870,6 +1888,22 @@ void window_clear_padding( struct x11drv_win_data *data )
     }
 }
 
+/* Win32 coordinates cannot express every position when the DPI of a window is scaled.  When win32u applies
+ * the geometry the window manager chose, the visible rect comes back rounded.  Nothing has asked for another
+ * place then, and requesting the rounded one starts an exchange that never ends with a window manager that
+ * insists on its geometry, as KWin does for a maximized window. */
+static BOOL is_rounded_wm_rect( struct x11drv_win_data *data, const RECT *rect )
+{
+    const RECT *wm_rect = &data->wm_rect;
+
+    if (!data->wm_rect_error || !EqualRect( wm_rect, &data->pending_state.rect )) return FALSE;
+    if (IsRectEmpty( &data->wm_rect_win32 ) &&
+        abs( rect->left - wm_rect->left ) <= data->wm_rect_error && abs( rect->top - wm_rect->top ) <= data->wm_rect_error &&
+        abs( rect->right - wm_rect->right ) <= data->wm_rect_error && abs( rect->bottom - wm_rect->bottom ) <= data->wm_rect_error)
+        data->wm_rect_win32 = *rect;
+    return !IsRectEmpty( rect ) && EqualRect( rect, &data->wm_rect_win32 );
+}
+
 static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL above )
 {
     UINT style = NtUserGetWindowLongW( data->hwnd, GWL_STYLE ), mask = 0;
@@ -1877,6 +1911,13 @@ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL abo
     BOOL old_above = data->pending_state.above;
     XWindowChanges changes;
     RECT *new_rect = &rect;
+
+    if (data->managed && is_rounded_wm_rect( data, &rect ))
+    {
+        TRACE( "window %p/%lx, %s is the rounded config %s of the window manager\n", data->hwnd, data->whole_window,
+               wine_dbgstr_rect(&rect), wine_dbgstr_rect(old_rect) );
+        rect = *old_rect;
+    }
 
     /* resizing a managed maximized window is not allowed */
     if ((style & WS_MAXIMIZE) && data->managed)
@@ -2001,13 +2042,16 @@ static void update_net_wm_states( struct x11drv_win_data *data )
 /***********************************************************************
  *     read_net_wm_states
  */
-UINT get_window_net_wm_state( Display *display, Window window )
+UINT get_window_net_wm_state( Display *display, Window window, BOOL *hidden )
 {
     Atom type, *state;
     int format;
     unsigned long i, j, count, remaining;
     UINT new_state = 0;
     BOOL maximized_horz = FALSE;
+
+    /* _NET_WM_STATE_HIDDEN is the window manager's own state, never requested: reported apart from the rest */
+    *hidden = FALSE;
 
     if (!XGetWindowProperty( display, window, x11drv_atom(_NET_WM_STATE), 0,
                              65536/sizeof(CARD32), False, XA_ATOM, &type, &format, &count,
@@ -2019,6 +2063,8 @@ UINT get_window_net_wm_state( Display *display, Window window )
             {
                 if (state[i] == x11drv_atom(_NET_WM_STATE_MAXIMIZED_HORZ))
                     maximized_horz = TRUE;
+                if (state[i] == x11drv_atom(_NET_WM_STATE_HIDDEN))
+                    *hidden = TRUE;
                 for (j=0; j < NB_NET_WM_STATES; j++)
                 {
                     if (state[i] == X11DRV_Atoms[net_wm_state_atoms[j] - FIRST_XATOM])
@@ -2053,12 +2099,44 @@ static void set_xembed_flags( struct x11drv_win_data *data, unsigned long flags 
 
 static HWND get_visible_predecessor( HWND hwnd );
 static void window_restack_below( struct x11drv_win_data *data, Window sibling );
+static void raise_predecessors( struct x11drv_win_data *data );
 
 /* whether set_style_hints() makes hwnd a group transient (WM_TRANSIENT_FOR = root) instead of transient for its owner */
 static BOOL is_owned_appwindow( HWND hwnd )
 {
     if (!NtUserGetWindowRelative( hwnd, GW_OWNER )) return FALSE;
     return (NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_APPWINDOW) != 0;
+}
+
+/* The window manager keeps the window in IconicState for a reason of its own, not because it was
+ * minimized.  mutter hides a decorated X11 window, with IconicState, until its frames client
+ * (mutter-x11-frames) has drawn the frame; while that client is slow, as when it has just been
+ * started, the state reaches us before the window is shown.  It does the same for a window on another
+ * workspace.  It sets _NET_WM_STATE_HIDDEN only for a window that is minimized (or whose ancestor is, or
+ * in "show desktop"), as EWMH describes the state, and so does KWin for a minimized window.  Only a
+ * window manager that supports _NET_WM_STATE_HIDDEN can tell the two apart. */
+static BOOL window_is_iconic_not_minimized( struct x11drv_win_data *data )
+{
+    return data->current_state.wm_state == IconicState && data->wm_iconic && !data->wm_hidden &&
+           is_net_supported( x11drv_atom(_NET_WM_STATE_HIDDEN) );
+}
+
+/* A full-screen window is activated when it is mapped even if it was shown without activation, for games
+ * that rely on it.  Not so a popup of the application in the foreground, such as a menu drawn in a window
+ * of the size of the screen: on Windows the main window keeps the activation when the popup is shown with
+ * SW_SHOWNOACTIVATE (issue 752).  Such a popup has an owner or is a tool window; the full-screen window of
+ * a game is neither. */
+static BOOL is_noactivate_popup( HWND hwnd, HWND foreground )
+{
+    DWORD pid = 0, fg_pid = 0;
+
+    if ((NtUserGetWindowLongW( hwnd, GWL_STYLE ) & (WS_POPUP | WS_CHILD)) != WS_POPUP) return FALSE;
+    if (!NtUserGetWindowRelative( hwnd, GW_OWNER ) &&
+        !(NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))) return FALSE;
+    if (!foreground) return FALSE;
+    NtUserGetWindowThread( hwnd, &pid );
+    NtUserGetWindowThread( foreground, &fg_pid );
+    return pid && pid == fg_pid;
 }
 
 static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state, BOOL activate )
@@ -2072,6 +2150,16 @@ static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state, B
     if (data->wm_state_serial && !data->current_state.wm_state != !data->pending_state.wm_state)
         return; /* another map/unmap WM_STATE update is pending, wait for it to complete */
     if (old_state == new_state) return; /* states are the same, nothing to update */
+
+    /* The window manager shows such a window by itself.  A remap would make mutter manage the window
+     * anew and wait for a new frame; the Win32 side was never minimized, there is nothing to restore. */
+    if (data->managed && MAKELONG(old_state, new_state) == MAKELONG(IconicState, NormalState) &&
+        window_is_iconic_not_minimized( data ))
+    {
+        TRACE( "window %p/%lx is kept iconic by the window manager, not minimized, waiting for it\n",
+               data->hwnd, data->whole_window );
+        return;
+    }
 
     /* When transitioning a window from IconicState to NormalState and the window is managed, go
      * through WithdrawnState. This is needed because Mutter doesn't unmap windows when making
@@ -2107,23 +2195,24 @@ static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state, B
     {
         /* try forcing activation if the window is supposed to be foreground or if it is fullscreen */
         BOOL allow_focus;
-        if (data->hwnd == foreground || data->is_fullscreen) activate = TRUE;
+        if (data->hwnd == foreground || (data->is_fullscreen && !is_noactivate_popup( data->hwnd, foreground )))
+            activate = TRUE;
         allow_focus = activate;
-        /* A decorated, ownerless top-level that is not itself the foreground window is
-         * otherwise mapped with _NET_WM_USER_TIME=0 (the freedesktop "do not focus on
-         * map" hint), which strands it behind on the WM stack.  When the foreground
-         * window belongs to the SAME process the application is already in front and
-         * this is just its taskbar/main frame whose visible child holds the foreground
-         * (e.g. FL Studio's 1x1 WS_CAPTION container with a transient content child).
-         * Clear only the "do not focus" hint so the WM may bring the app forward on
-         * startup (issue 52) -- but do NOT set 'activate': that would additionally
-         * request a Win32 activation for the container and fight the foreground content
-         * child, producing a server-side activation ping-pong that hangs the app.
-         * Restricted to managed, non-embedded, ownerless, captioned windows so it never
-         * affects embedded VST3/DComp plugin frames, tool/popup windows, or splash
-         * screens (no WS_CAPTION). */
+        /* A window that is not the foreground window is mapped with _NET_WM_USER_TIME 0,
+         * the freedesktop hint not to focus it on map.  The TApplication window of a Delphi
+         * application is an ownerless WS_CAPTION window of size 0x0 at the centre of the
+         * screen, mapped while the main form of the same process holds the foreground.  With
+         * the hint on it KWin left FL Studio's main form behind the window that had the
+         * focus before the start (issue 52).  Leave out the hint for such a window only: it
+         * has no area, so the window manager cannot take the focus away from anything with
+         * it.  'activate' stays unset; a Win32 activation of the TApplication window fights
+         * the main form and hangs the application.  A window with an area keeps the hint as
+         * in upstream: a second top-level window shown with SW_SHOWNOACTIVATE became the
+         * foreground window under kwin_x11 without it (issue 773), and so did a tooltip
+         * created without WS_POPUP (issue 744). */
         if (!allow_focus && foreground && data->managed && !data->embedded
-                 && (NtUserGetWindowLongW( data->hwnd, GWL_STYLE ) & WS_CAPTION)
+                 && IsRectEmpty( &data->rects.window )
+                 && (NtUserGetWindowLongW( data->hwnd, GWL_STYLE ) & WS_CAPTION) == WS_CAPTION
                  && !NtUserGetWindowRelative( data->hwnd, GW_OWNER ))
         {
             DWORD pid = 0, fg_pid = 0;
@@ -2287,6 +2376,11 @@ static UINT window_update_client_state( struct x11drv_win_data *data )
     }
     if (!(old_style & WS_MINIMIZE) && (new_style & WS_MINIMIZE))
     {
+        if (window_is_iconic_not_minimized( data ))
+        {
+            TRACE( "window %p/%lx iconic without _NET_WM_STATE_HIDDEN, not minimized\n", data->hwnd, data->whole_window );
+            return 0;
+        }
         if ((old_style & WS_MINIMIZEBOX) && !(old_style & WS_DISABLED))
         {
             TRACE( "minimizing win %p/%lx\n", data->hwnd, data->whole_window );
@@ -2347,6 +2441,8 @@ static UINT window_update_client_config( struct x11drv_win_data *data )
     if (data->net_wm_state_serial && !was_moved) return 0; /* another _NET_WM_STATE update is pending, wait for it to complete */
     if (data->mwm_hints_serial) return 0; /* another MWM_HINT update is pending, wait for it to complete */
     if (data->configure_serial) return 0; /* another config update is pending, wait for it to complete */
+    /* win32 has the rect already, as close as its coordinates get */
+    if (EqualRect( &data->current_state.rect, &data->wm_rect ) && is_rounded_wm_rect( data, &data->rects.visible )) return 0;
 
     /* Ignore fullscreen config changes when it's still on the same monitor. This is needed because
      * adding __NET_WM_STATE_FULLSCREEN will make WMs move the window to cover exactly the monitor
@@ -2394,8 +2490,9 @@ BOOL X11DRV_GetWindowStateUpdates( HWND hwnd, UINT *state_cmd, UINT *swp_flags, 
 {
     struct x11drv_thread_data *thread_data = x11drv_thread_data();
     struct x11drv_win_data *data;
+    UINT dpi = NtUserGetDpiForWindow( hwnd ), raw_dpi = NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI );
     HWND old_foreground, anchor;
-    POINT stale_pt;
+    POINT frame_pt;
 
     *state_cmd = *swp_flags = 0;
     *foreground = 0;
@@ -2407,12 +2504,25 @@ BOOL X11DRV_GetWindowStateUpdates( HWND hwnd, UINT *state_cmd, UINT *swp_flags, 
      * foreground then never leaves the null state. */
     old_foreground = NtUserGetForegroundWindow();
     if (!(anchor = old_foreground)) anchor = NtUserGetDesktopWindow();
-    if (!is_virtual_desktop() && NtUserGetWindowThread( anchor, NULL ) == GetCurrentThreadId() &&
-        !window_has_pending_wm_state( anchor, NormalState ) && !window_is_reparenting( anchor ) &&
-        !thread_data->net_active_window_serial)
+    /* A foreground window is given up to the active window of the window manager only when
+     * _NET_ACTIVE_WINDOW has changed since this thread last compared the two.  That they
+     * differ is not enough: a thread attached to the input of this one can make a window of
+     * this thread the foreground window (SetFocus(), SetActiveWindow()), and the activation
+     * request then goes out on the connection of that thread.  This thread has no request
+     * pending, still knows the previous active window, and would take the foreground back
+     * for it before the window manager has answered; the two threads then requested the
+     * activation of the two windows in turn, and either window ended up as the foreground.
+     * With no foreground window there is nothing to keep, and the active window is followed
+     * as it is. */
+    if (is_virtual_desktop() || NtUserGetWindowThread( anchor, NULL ) != GetCurrentThreadId())
+        thread_data->net_active_window_changed = FALSE; /* the thread of the foreground window compares */
+    else if ((thread_data->net_active_window_changed || !old_foreground) &&
+             !window_has_pending_wm_state( anchor, NormalState ) && !window_is_reparenting( anchor ) &&
+             !thread_data->net_active_window_serial)
     {
         Window net_active = thread_data->current_state.net_active_window;
 
+        thread_data->net_active_window_changed = FALSE;
         *foreground = hwnd_from_window( thread_data->display, net_active );
         /* hwnd_from_window() resolves every X window it does not know to the desktop.  For a
          * foreign client that is what the switch means, but the window manager can also still
@@ -2431,28 +2541,36 @@ BOOL X11DRV_GetWindowStateUpdates( HWND hwnd, UINT *state_cmd, UINT *swp_flags, 
     {
         BOOL follow;
 
-        *state_cmd = window_update_client_state( data );
+        if ((*state_cmd = window_update_client_state( data ))) data->wm_restored = FALSE;
         *swp_flags = window_update_client_config( data );
         if (*state_cmd) thread_data->wm_state_update_hwnd = hwnd;
-        *rect = window_rect_from_visible( &data->rects, data->current_state.rect );
-        /* the pointer left this window onto a decoration the X server cannot see (X11DRV_LeaveNotify)
-         * and the window manager is moving the window under it: move the stale pointer position
-         * along, so that the WM_MOUSEMOVE the server synthesizes after the move stays outside */
-        if ((follow = *swp_flags && thread_data->stale_leave_hwnd == hwnd))
+        if (*swp_flags)
         {
-            stale_pt.x = data->current_state.rect.left + thread_data->stale_leave_rel.x;
-            stale_pt.y = data->current_state.rect.top + thread_data->stale_leave_rel.y;
+            data->wm_rect = data->current_state.rect;
+            SetRectEmpty( &data->wm_rect_win32 );
+            /* half a unit of the window to win32 and half a pixel back, and a pixel for the frame in between */
+            data->wm_rect_error = !dpi || dpi == raw_dpi ? 0 : (raw_dpi + 3 * dpi) / (2 * dpi);
+        }
+        *rect = window_rect_from_visible( &data->rects, data->current_state.rect );
+        /* the pointer is on the frame of this window (X11DRV_LeaveNotify) and the window manager is
+         * moving the window with it: move the position along, so that the WM_MOUSEMOVE the server
+         * synthesizes after the move stays on the frame */
+        if ((follow = *swp_flags && thread_data->pointer_left_hwnd == hwnd))
+        {
+            frame_pt.x = data->current_state.rect.left + thread_data->pointer_left_rel.x;
+            frame_pt.y = data->current_state.rect.top + thread_data->pointer_left_rel.y;
+            follow = PtInRect( rect, frame_pt );
         }
         release_win_data( data );
         if (follow)
         {
             INPUT input = {.type = INPUT_MOUSE};
 
-            input.mi.dx = stale_pt.x;
-            input.mi.dy = stale_pt.y;
+            input.mi.dx = frame_pt.x;
+            input.mi.dy = frame_pt.y;
             input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-            TRACE( "hwnd %p moved by the window manager, stale pointer kept at %s\n", hwnd, wine_dbgstr_point(&stale_pt) );
-            NtUserSendHardwareInput( 0, 0, &input, 0 );
+            TRACE( "hwnd %p moved by the window manager, pointer kept on its frame at %s\n", hwnd, wine_dbgstr_point(&frame_pt) );
+            NtUserSendHardwareInput( hwnd, 0, &input, 0 );
         }
     }
 
@@ -2495,17 +2613,22 @@ void window_wm_state_notify( struct x11drv_win_data *data, unsigned long serial,
     UINT *desired = &data->desired_state.wm_state, *pending = &data->pending_state.wm_state, *current = &data->current_state.wm_state;
     unsigned long *expect_serial = &data->wm_state_serial;
     const char *reason = NULL, *expected, *received, *prefix;
-    UINT old_state = *current;
+    UINT old_state = *current, requested = *expect_serial ? *pending : *current;
 
     prefix = wine_dbg_sprintf( "window %p/%lx ", data->hwnd, data->whole_window );
     received = wine_dbg_sprintf( "WM_STATE %#x/%lu", value, serial );
     expected = *expect_serial ? wine_dbg_sprintf( ", expected %#x/%lu", *pending, *expect_serial ) : "";
     /* ignore Metacity/Mutter transient NormalState during WithdrawnState <-> IconicState transitions */
     if (value == NormalState && *current + *pending == IconicState) reason = "transient ";
+    /* an IconicState we did not ask for is the window manager's own, it stays so while the window is iconic */
+    if (value != IconicState) data->wm_iconic = FALSE;
+    else if (requested != IconicState) data->wm_iconic = TRUE;
 
     if (!handle_state_change( serial, expect_serial, sizeof(value), &value, desired, pending,
                               current, expected, prefix, received, reason ))
         return;
+    /* the window follows when it handles the WM_WINE_WINDOW_STATE_CHANGED posted for this event */
+    data->wm_restored = data->managed && requested == IconicState && value == NormalState;
     data->current_state.activate = data->pending_state.activate;
     data->reparenting = 0;
     data->unmaximize_retry = FALSE;
@@ -2747,6 +2870,9 @@ void net_active_window_notify( unsigned long serial, Window value, Time time )
      * out of sync with X for good.  Post to the desktop window instead: its
      * owner thread passes that check through the same desktop fallback. */
     if (!(foreground = NtUserGetForegroundWindow())) foreground = NtUserGetDesktopWindow();
+    /* the thread of the foreground window compares it with the new active window, see
+     * X11DRV_GetWindowStateUpdates(); what another thread has seen is no reason for it */
+    data->net_active_window_changed = NtUserGetWindowThread( foreground, NULL ) == GetCurrentThreadId();
     NtUserPostMessage( foreground, WM_WINE_WINDOW_STATE_CHANGED, 0, 0 );
 
     /* The window manager may restack before it confirms an activation we asked for (one
@@ -2869,45 +2995,18 @@ static void update_zorder_transient( struct x11drv_win_data *data, HWND prev )
 void net_client_list_stacking_notify(void)
 {
     struct x11drv_win_data *data;
-    unsigned long i, count, remaining, idx_window = ~0ul, idx_sibling = ~0ul;
-    Window sibling, *list = NULL;
     HWND foreground, prev;
-    Display *display;
-    int format;
-    Atom type;
 
     if (is_virtual_desktop()) return;
     if (!(foreground = NtUserGetForegroundWindow())) return;
     if (NtUserGetWindowThread( foreground, NULL ) != GetCurrentThreadId()) return;
 
-    prev = get_visible_predecessor( foreground );
-    if (!prev || !(sibling = X11DRV_get_whole_window( prev ))) return;
+    if (!(prev = get_visible_predecessor( foreground ))) return;
 
     if (!(data = get_win_data( foreground ))) return;
-    if (!data->whole_window || !data->managed || data->embedded || sibling == data->whole_window) goto done;
+    if (!data->whole_window || !data->managed || data->embedded) goto done;
     update_zorder_transient( data, prev );
-    /* only when X and win32 agree on the active window: right after a click the win32
-     * foreground still lags behind, the activation path takes care of that case */
-    if (x11drv_thread_data()->current_state.net_active_window != data->whole_window) goto done;
-
-    display = data->display;
-    if (XGetWindowProperty( display, DefaultRootWindow( display ), x11drv_atom(_NET_CLIENT_LIST_STACKING), 0,
-                            65536 / sizeof(Window), False, XA_WINDOW, &type, &format, &count,
-                            &remaining, (unsigned char **)&list ))
-        goto done;
-    if (type == XA_WINDOW && format == 32)
-    {
-        for (i = 0; i < count; i++) /* bottom-to-top */
-        {
-            if (list[i] == data->whole_window) idx_window = i;
-            else if (list[i] == sibling) idx_sibling = i;
-        }
-    }
-    XFree( list );
-    if (idx_window == ~0ul || idx_sibling == ~0ul || idx_window < idx_sibling) goto done;
-
-    TRACE( "window %p/%lx stacked above win32 predecessor %p/%lx, restacking\n", foreground, data->whole_window, prev, sibling );
-    window_restack_below( data, sibling );
+    raise_predecessors( data );
 
 done:
     release_win_data( data );
@@ -3051,6 +3150,24 @@ void make_window_embedded( struct x11drv_win_data *data )
 }
 
 
+static void send_net_restack_window( Display *display, Window window, Window sibling, int detail )
+{
+    XEvent xev = {0};
+
+    xev.xclient.type = ClientMessage;
+    xev.xclient.window = window;
+    xev.xclient.message_type = x11drv_atom(_NET_RESTACK_WINDOW);
+    xev.xclient.serial = 0;
+    xev.xclient.display = display;
+    xev.xclient.send_event = True;
+    xev.xclient.format = 32;
+    xev.xclient.data.l[0] = sibling ? 1 : 2; /* source indication: normal application, or pager */
+    xev.xclient.data.l[1] = sibling;
+    xev.xclient.data.l[2] = detail;
+    XSendEvent( display, root_window, False, SubstructureRedirectMask | SubstructureNotifyMask, &xev );
+}
+
+
 /***********************************************************************
  *     window_restack_below
  *
@@ -3063,25 +3180,84 @@ void make_window_embedded( struct x11drv_win_data *data )
  */
 static void window_restack_below( struct x11drv_win_data *data, Window sibling )
 {
-    XEvent xev = {0};
-
     if (!data->whole_window || !data->managed || data->embedded) return;
     if (data->pending_state.wm_state == WithdrawnState) return; /* the window manager doesn't know the window yet */
     if (sibling == data->whole_window) return;
 
-    xev.xclient.type = ClientMessage;
-    xev.xclient.window = data->whole_window;
-    xev.xclient.message_type = x11drv_atom(_NET_RESTACK_WINDOW);
-    xev.xclient.serial = 0;
-    xev.xclient.display = data->display;
-    xev.xclient.send_event = True;
-    xev.xclient.format = 32;
-    xev.xclient.data.l[0] = 1; /* source indication: normal application */
-    xev.xclient.data.l[1] = sibling;
-    xev.xclient.data.l[2] = Below;
-
     TRACE( "window %p/%lx, requesting restack below %lx\n", data->hwnd, data->whole_window, sibling );
-    XSendEvent( data->display, root_window, False, SubstructureRedirectMask | SubstructureNotifyMask, &xev );
+    send_net_restack_window( data->display, data->whole_window, sibling, Below );
+}
+
+
+/***********************************************************************
+ *     raise_predecessors
+ *
+ * The window manager raised the active window on its own.  Ask it to raise the windows
+ * of this process that win32 has above that window as well, if one of them is stacked
+ * below it.
+ *
+ * Lowering the window below its predecessor instead takes it away from the user:
+ * KWin applies a restack request to an internal order, in which the predecessor still
+ * has the place where it was last raised itself, whatever is shown because of
+ * WM_TRANSIENT_FOR.  The window lands there, behind every window of another
+ * application that came to the front since (giang17/wine issue 41).  And a request to
+ * put the predecessor directly above the window must not be repeated: KWin 5 drops it
+ * to the bottom when it is there already.  A raise without a sibling is safe to repeat.
+ * KWin only takes that from a pager, and it is sent once per user input until the
+ * stacking shows its effect.
+ *
+ * Windows with WM_TRANSIENT_FOR follow the window they are transient for.
+ */
+static void raise_predecessors( struct x11drv_win_data *data )
+{
+    unsigned long i, count, remaining, idx_window = ~0ul;
+    struct x11drv_win_data *prev_data;
+    Window window, *list = NULL;
+    BOOL raise = FALSE;
+    int format;
+    HWND prev;
+    Atom type;
+
+    if (!data->whole_window || !data->managed || data->embedded) return;
+    /* only when X and win32 agree on the active window: the window manager raises it once more when
+     * it handles an activation request, net_active_window_notify() gets here when that is done */
+    if (x11drv_thread_data()->current_state.net_active_window != data->whole_window) return;
+
+    if (XGetWindowProperty( data->display, DefaultRootWindow( data->display ), x11drv_atom(_NET_CLIENT_LIST_STACKING),
+                            0, 65536 / sizeof(CARD32), False, XA_WINDOW, &type, &format, &count,
+                            &remaining, (unsigned char **)&list ))
+        return;
+    if (type != XA_WINDOW || format != 32) count = 0;
+    for (i = 0; i < count; i++) /* bottom-to-top */
+        if (list[i] == data->whole_window) idx_window = i;
+    if (idx_window == ~0ul) goto done;
+
+    for (prev = NtUserGetWindowRelative( data->hwnd, GW_HWNDPREV ); prev;
+         prev = NtUserGetWindowRelative( prev, GW_HWNDPREV ))
+    {
+        if ((NtUserGetWindowLongW( prev, GWL_STYLE ) & (WS_VISIBLE | WS_MINIMIZE)) != WS_VISIBLE) continue;
+        if (NtUserGetWindowRelative( prev, GW_OWNER ) && !is_owned_appwindow( prev )) continue;
+        if (!(prev_data = get_win_data( prev ))) continue; /* not a window of this process */
+        window = prev_data->managed && !prev_data->embedded ? prev_data->whole_window : 0;
+        if (window && prev_data->zorder_transient_for == data->whole_window) window = 0;
+        release_win_data( prev_data );
+
+        for (i = 0; window && i < count; i++) if (list[i] == window) break;
+        if (!window || i == count) continue;
+        if (!raise)
+        {
+            if (i > idx_window) continue;
+            if (data->raise_pending && data->raise_user_time == data->user_time) goto done;
+            raise = TRUE; /* and all the windows above it, to keep their order */
+        }
+        TRACE( "window %p/%lx, requesting raise of %p/%lx\n", data->hwnd, data->whole_window, prev, window );
+        send_net_restack_window( data->display, window, 0, Above );
+    }
+    data->raise_pending = raise;
+    data->raise_user_time = data->user_time;
+
+done:
+    if (list) XFree( list );
 }
 
 
@@ -3094,8 +3270,8 @@ static void sync_window_position( struct x11drv_win_data *data, UINT swp_flags, 
 {
     DWORD style = NtUserGetWindowLongW( data->hwnd, GWL_STYLE );
     DWORD ex_style = NtUserGetWindowLongW( data->hwnd, GWL_EXSTYLE );
+    BOOL above = FALSE, raise_above = FALSE;
     RECT new_rect, window_rect;
-    BOOL above = FALSE;
     Window sibling = 0;
 
     if (data->managed && ((style & WS_MINIMIZE) || data->desired_state.wm_state == IconicState)) return;
@@ -3112,9 +3288,18 @@ static void sync_window_position( struct x11drv_win_data *data, UINT swp_flags, 
         /* for managed windows the sibling-relative order goes out as _NET_RESTACK_WINDOW instead;
          * the window's own popups are no sibling there, the window manager keeps them above
          * (an unmanaged window must not be raised over them, so they still count for "top") */
-        else if (data->managed && (prev = get_visible_predecessor( data->hwnd )))
-            sibling = X11DRV_get_whole_window( prev );
+        else if (data->managed) prev = get_visible_predecessor( data->hwnd );
         update_zorder_transient( data, prev );
+        if (prev && data->managed)
+        {
+            /* after a raise by the window manager the windows above follow; so do those it keeps above by
+             * itself (group transients, tool windows from update_zorder_transient), for any Z-order change */
+            if ((swp_flags & SWP_WINE_ZORDER_SYNC) || is_owned_by( prev, data->hwnd ) ||
+                prev == data->zorder_transient_child)
+                raise_above = TRUE;
+            else
+                sibling = X11DRV_get_whole_window( prev );
+        }
     }
 
     set_size_hints( data, style );
@@ -3141,7 +3326,8 @@ static void sync_window_position( struct x11drv_win_data *data, UINT swp_flags, 
                                         window_rect.top - old_rects->window.top );
 
     window_set_config( data, new_rect, above );
-    if (sibling) window_restack_below( data, sibling );
+    if (raise_above) raise_predecessors( data );
+    else if (sibling) window_restack_below( data, sibling );
 }
 
 
@@ -3493,6 +3679,7 @@ static void create_whole_window( struct x11drv_win_data *data )
     {
         TRACE( "window %p asked for DWM glass before creation, using an ARGB visual\n", data->hwnd );
         data->wants_argb = 1;
+        data->dwm_alpha = 1;
         data->vis = argb_visual;
         data->use_alpha = TRUE;
     }
@@ -3592,6 +3779,8 @@ static void destroy_whole_window( struct x11drv_win_data *data, BOOL already_des
     data->configure_serial = 0;
     data->net_wm_icon_serial = 0;
     data->wm_fullscreen = FALSE;
+    data->wm_iconic = FALSE;
+    data->wm_hidden = FALSE;
     data->fullscreen_dropped_serial = 0;
     data->reparenting = 0;
 
@@ -3651,22 +3840,35 @@ void set_window_visual( struct x11drv_win_data *data, const XVisualInfo *vis, BO
  * Alpha capability is a property of the WINDOW, not a side effect of the last
  * API call that touched it.  DwmExtendFrameIntoClientArea( margins = -1 ) asks
  * for full glass, which on Windows makes the client area per-pixel alpha
- * capable and combines with an LWA_ALPHA constant opacity.  dwmapi records the
+ * capable and combines with an LWA_ALPHA constant opacity, and so does
+ * DwmEnableBlurBehindWindow(), which Qt 6 calls for its transparent windows
+ * (issue 779).  dwmapi records the
  * request as a window property; pick it up here and remember it in the window
  * data, so a later SetLayeredWindowAttributes cannot drop it again.
  *
  * The transition is one-way on purpose: set_window_visual() destroys and
  * re-creates the X window, which must not happen repeatedly while the window
  * is being dragged.  The bit is cleared in SetWindowStyle when WS_EX_LAYERED
- * changes, which is where layered attributes are reset anyway.
+ * changes, which is where layered attributes are reset anyway, and here once
+ * the application has taken its request to the DWM back.
  */
 void update_window_argb_visual( struct x11drv_win_data *data )
 {
+    if (data->dwm_alpha && !data->ulw_surface && !get_marker_prop( data->hwnd, dwm_glass_prop ))
+    {
+        TRACE( "window %p no longer asks for DWM glass\n", data->hwnd );
+        data->dwm_alpha = 0;
+        data->wants_argb = 0;
+        set_window_visual( data, &default_visual, FALSE );
+        return;
+    }
+
     if (!data->wants_argb)
     {
         if (!get_marker_prop( data->hwnd, dwm_glass_prop )) return;
         TRACE( "window %p requested DWM glass, using an ARGB visual\n", data->hwnd );
         data->wants_argb = 1;
+        data->dwm_alpha = 1;
     }
 
     if (!data->embedded && argb_visual.visualid) set_window_visual( data, &argb_visual, TRUE );
@@ -3716,6 +3918,7 @@ void X11DRV_SetWindowStyle( HWND hwnd, INT offset, STYLESTRUCT *style )
         {
             data->layered = FALSE;
             data->wants_argb = 0;
+            data->dwm_alpha = 0;
             data->ulw_surface = 0;
             set_window_visual( data, &default_visual, FALSE );
             sync_window_opacity( data->display, data->whole_window, 0, 0 );
@@ -4423,6 +4626,7 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     UINT ex_style = NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ), new_style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
     struct window_rects old_rects;
     BOOL is_managed, was_fullscreen, activate = !(swp_flags & SWP_NOACTIVATE), fullscreen = !!(swp_flags & WINE_SWP_FULLSCREEN);
+    UINT wm_state;
 
     if ((is_managed = is_window_managed( hwnd, swp_flags, fullscreen ))) make_owner_managed( hwnd );
 
@@ -4508,7 +4712,16 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
 
     /* a hidden window keeps no tool window transient for itself */
     if (!(new_style & WS_VISIBLE)) update_zorder_transient( data, NULL );
-    window_set_wm_state( data, get_desired_wm_state( new_style, new_rects ), activate );
+    wm_state = get_desired_wm_state( new_style, new_rects );
+    /* The window manager has restored the window and the window has not handled that yet.  A position
+     * change in between is not a request to minimize it again. */
+    if (wm_state == IconicState && data->wm_restored && !data->wm_state_serial && !(swp_flags & SWP_STATECHANGED))
+        TRACE( "window %p/%lx is being restored by the window manager, not iconifying\n", hwnd, data->whole_window );
+    else
+    {
+        data->wm_restored = FALSE;
+        window_set_wm_state( data, wm_state, activate );
+    }
     if (!data->wm_state_serial && data->pending_state.wm_state != WithdrawnState)
     {
         if (swp_flags & (SWP_FRAMECHANGED | SWP_STATECHANGED)) set_wm_hints( data );

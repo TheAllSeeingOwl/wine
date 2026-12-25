@@ -603,6 +603,9 @@ void cancel_capture_for_wm_change( HWND hwnd )
         for (i = 0; i < ARRAY_SIZE(buttons); i++) keystate[i] = desktop_shm->keystate[buttons[i]];
     if (status) return;
     for (i = 0; i < ARRAY_SIZE(buttons); i++) if (keystate[i] & 0x80) return;
+    /* The state of the desktop changes when the release arrives.  Until the thread has read it the
+     * click is not over: a button that loses the capture now does not report it. */
+    for (i = 0; i < ARRAY_SIZE(buttons); i++) if (NtUserGetKeyState( buttons[i] ) & 0x8000) return;
 
     TRACE( "window manager changed %p, cancelling capture %p\n", hwnd, info.hwndCapture );
     send_message( info.hwndCapture, WM_CANCELMODE, 0, 0 );
@@ -2172,14 +2175,19 @@ failed:
     return FALSE;
 }
 
+static BOOL set_foreground_window_flags( HWND hwnd, BOOL mouse, BOOL internal, UINT flags, HWND *prev_active );
+
 /**********************************************************************
- *           NtUserSetActiveWindow    (win32u.@)
+ *           set_thread_active_window
+ *
+ * SetActiveWindow(). A call of the application may make the window the foreground window,
+ * a call from inside Wine (take_foreground FALSE) leaves the foreground where it is.
  */
-HWND WINAPI NtUserSetActiveWindow( HWND hwnd )
+HWND set_thread_active_window( HWND hwnd, BOOL take_foreground )
 {
     HWND prev;
 
-    TRACE( "%p\n", hwnd );
+    TRACE( "%p, take_foreground %u\n", hwnd, take_foreground );
 
     if (hwnd)
     {
@@ -2197,8 +2205,40 @@ HWND WINAPI NtUserSetActiveWindow( HWND hwnd )
             return get_active_window();  /* Windows doesn't seem to return an error here */
     }
 
+    if (hwnd && take_foreground)
+    {
+        /* the call of the foreground thread confirms the foreground, and the call of another
+         * thread takes it when Windows does: the server decides, and the window becomes the
+         * active window of the thread in either case */
+        prev = get_active_window();
+        if (!set_foreground_window_flags( hwnd, FALSE, FALSE, SET_FOREGROUND_ACTIVE, &prev )) return 0;
+        return prev;
+    }
+
     if (!set_active_window( hwnd, &prev, FALSE, TRUE, 0 )) return 0;
+
+    if (hwnd)
+    {
+        /* the call of the foreground thread confirms the foreground, also when the window is
+         * active already: a thread that took the foreground before does not get it back with
+         * SetFocus() then */
+        SERVER_START_REQ( set_foreground_window )
+        {
+            req->handle = wine_server_user_handle( hwnd );
+            req->flags = SET_FOREGROUND_CONFIRM;
+            wine_server_call( req );
+        }
+        SERVER_END_REQ;
+    }
     return prev;
+}
+
+/**********************************************************************
+ *           NtUserSetActiveWindow    (win32u.@)
+ */
+HWND WINAPI NtUserSetActiveWindow( HWND hwnd )
+{
+    return set_thread_active_window( hwnd, TRUE );
 }
 
 /*****************************************************************
@@ -2241,7 +2281,8 @@ HWND WINAPI NtUserSetFocus( HWND hwnd )
         if (call_hooks( WH_CBT, HCBT_SETFOCUS, (WPARAM)hwnd, (LPARAM)previous, 0 )) return 0;
 
         /* activate hwndTop if needed. */
-        if (!(active = get_active_window()) && !set_foreground_window( hwndTop, FALSE, FALSE )) return 0;
+        if (!(active = get_active_window()) &&
+            !set_foreground_window_flags( hwndTop, FALSE, FALSE, SET_FOREGROUND_FOCUS, NULL )) return 0;
         if (hwndTop != active)
         {
             if (!set_active_window( hwndTop, NULL, FALSE, FALSE, 0 )) return 0;
@@ -2272,7 +2313,7 @@ BOOL WINAPI NtUserSetForegroundWindow( HWND hwnd )
 /*******************************************************************
  *		set_foreground_window
  */
-BOOL set_foreground_window( HWND hwnd, BOOL mouse, BOOL internal )
+static BOOL set_foreground_window_flags( HWND hwnd, BOOL mouse, BOOL internal, UINT flags, HWND *prev_active )
 {
     BOOL ret, send_msg_old = FALSE, send_msg_new = FALSE;
     DWORD new_thread_id, old_thread_id;
@@ -2285,6 +2326,7 @@ BOOL set_foreground_window( HWND hwnd, BOOL mouse, BOOL internal )
     {
         req->handle = wine_server_user_handle( hwnd );
         req->internal = internal;
+        req->flags = flags;
         if ((ret = !wine_server_call_err( req )))
         {
             previous = wine_server_ptr_handle( reply->previous );
@@ -2310,8 +2352,31 @@ BOOL set_foreground_window( HWND hwnd, BOOL mouse, BOOL internal )
             NtUserMessageCall( hwnd, WM_WINE_SETACTIVEWINDOW, (WPARAM)hwnd, old_thread_id,
                                0, NtUserSendNotifyMessage, FALSE );
         else  /* new window belongs to us */
-            ret = set_active_window( hwnd, NULL, mouse, TRUE, old_thread_id );
+            ret = set_active_window( hwnd, prev_active, mouse, TRUE, old_thread_id );
     }
+    return ret;
+}
+
+BOOL set_foreground_window( HWND hwnd, BOOL mouse, BOOL internal )
+{
+    return set_foreground_window_flags( hwnd, mouse, internal, 0, NULL );
+}
+
+/*******************************************************************
+ *		allow_set_foreground_window
+ *
+ * AllowSetForegroundWindow(): a process that may take the foreground lets another one take it.
+ */
+BOOL allow_set_foreground_window( DWORD pid )
+{
+    BOOL ret;
+
+    SERVER_START_REQ( allow_set_foreground )
+    {
+        req->pid = pid;
+        ret = !wine_server_call_err( req );
+    }
+    SERVER_END_REQ;
     return ret;
 }
 

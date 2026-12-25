@@ -140,6 +140,7 @@ struct msg_queue
     struct list            input_entry;     /* entry in input->queues */
     struct hook_table     *hooks;           /* hook table */
     int                    keystate_lock;   /* owns an input keystate lock */
+    int                    took_foreground; /* thread has taken the foreground, or was given it by the user */
     queue_shm_t           *shared;          /* queue in session shared memory */
 };
 
@@ -325,6 +326,7 @@ static struct msg_queue *create_msg_queue( struct thread *thread, struct thread_
         list_add_tail( &input->queues, &queue->input_entry );
         queue->hooks           = NULL;
         queue->keystate_lock   = 0;
+        queue->took_foreground = 0;
         list_init( &queue->send_result );
         list_init( &queue->callback_result );
         list_init( &queue->pending_timers );
@@ -650,7 +652,7 @@ static void update_desktop_cursor_handle( struct desktop *desktop, struct thread
 }
 
 /* set the cursor position and queue the corresponding mouse message */
-static void set_cursor_pos( struct desktop *desktop, int x, int y )
+static void set_cursor_pos( struct desktop *desktop, user_handle_t win, int x, int y )
 {
     static const struct hw_msg_source source = { IMDT_UNAVAILABLE, IMO_SYSTEM };
     const struct rawinput_device *device;
@@ -664,6 +666,7 @@ static void set_cursor_pos( struct desktop *desktop, int x, int y )
 
     if (!(msg = alloc_hardware_message( 0, source, get_tick_count(), 0 ))) return;
 
+    msg->win = win;
     msg->msg = WM_MOUSEMOVE;
     msg->x   = x;
     msg->y   = y;
@@ -674,9 +677,13 @@ static void set_cursor_pos( struct desktop *desktop, int x, int y )
 void update_cursor_pos( struct desktop *desktop )
 {
     desktop_shm_t *desktop_shm;
+    user_handle_t win = 0;
 
     desktop_shm = desktop->shared;
-    set_cursor_pos( desktop, desktop_shm->cursor.x, desktop_shm->cursor.y );
+    /* the driver may have reported the cursor on the frame the window manager draws for a window */
+    if (is_point_on_host_frame( desktop, desktop->cursor_win, desktop_shm->cursor.x, desktop_shm->cursor.y ))
+        win = desktop->cursor_win;
+    set_cursor_pos( desktop, win, desktop_shm->cursor.x, desktop_shm->cursor.y );
 }
 
 /* retrieve default position and time for synthesized messages */
@@ -690,12 +697,33 @@ static void get_message_defaults( struct msg_queue *queue, int *x, int *y, unsig
     *time = get_tick_count();
 }
 
+/* find the window that holds the mouse with a button pressed, if it isn't of the foreground input */
+static user_handle_t get_background_clip_window( struct desktop *desktop )
+{
+    static const unsigned char buttons[] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 };
+    const desktop_shm_t *desktop_shm = desktop->shared;
+    struct thread *thread;
+    user_handle_t win;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(buttons); i++) if (desktop_shm->keystate[buttons[i]] & 0x80) break;
+    if (i == ARRAY_SIZE(buttons)) return 0;
+
+    /* the driver gets the mouse events in the thread of the top-level window */
+    if (!(win = get_top_level_window( desktop->cursor_win ))) return 0;
+    if (!(thread = get_window_thread( win ))) return 0;
+    if (!thread->queue || thread->queue->input == desktop->foreground_input) win = 0;
+    release_object( thread );
+    return win;
+}
+
 /* set the cursor clip rectangle */
 void set_clip_rectangle( struct desktop *desktop, const struct rectangle *rect, unsigned int flags, int reset )
 {
     desktop_shm_t *desktop_shm = desktop->shared;
     struct rectangle top_rect, new_rect;
     unsigned int old_flags;
+    user_handle_t win;
     int x, y;
 
     get_virtual_screen_rect( desktop, &top_rect, 1 );
@@ -722,7 +750,7 @@ void set_clip_rectangle( struct desktop *desktop, const struct rectangle *rect, 
     /* warp the mouse to be inside the clip rect */
     x = max( min( desktop_shm->cursor.x, new_rect.right - 1 ), new_rect.left );
     y = max( min( desktop_shm->cursor.y, new_rect.bottom - 1 ), new_rect.top );
-    if (x != desktop_shm->cursor.x || y != desktop_shm->cursor.y) set_cursor_pos( desktop, x, y );
+    if (x != desktop_shm->cursor.x || y != desktop_shm->cursor.y) set_cursor_pos( desktop, 0, x, y );
 
     /* request clip cursor rectangle reset to the desktop thread */
     if (reset) post_desktop_message( desktop, WM_WINE_CLIPCURSOR, flags, FALSE );
@@ -730,6 +758,19 @@ void set_clip_rectangle( struct desktop *desktop, const struct rectangle *rect, 
     /* notify foreground thread of reset, clipped, or released cursor rect */
     if (reset || flags != SET_CURSOR_NOCLIP || old_flags != SET_CURSOR_NOCLIP)
         queue_cursor_message( desktop, 0, WM_WINE_CLIPCURSOR, flags, reset );
+
+    /* A window embedded into a window of another X11 client can be clicked without getting the
+     * foreground. Its thread has the pointer while the button is pressed, and has to clip it. */
+    if (desktop->clip_win && (reset || flags == SET_CURSOR_NOCLIP))
+    {
+        queue_cursor_message( desktop, desktop->clip_win, WM_WINE_CLIPCURSOR, flags, reset );
+        desktop->clip_win = 0;
+    }
+    else if (!reset && flags != SET_CURSOR_NOCLIP && (win = get_background_clip_window( desktop )))
+    {
+        queue_cursor_message( desktop, win, WM_WINE_CLIPCURSOR, flags, reset );
+        desktop->clip_win = win;
+    }
 }
 
 /* change the foreground input and reset the cursor clip rect */
@@ -750,6 +791,38 @@ static void set_foreground_input( struct desktop *desktop, struct thread_input *
     {
         input_shm_t *old_shared = shared;
         SHARED_WRITE_BEGIN( input_shm, input_shm_t )
+        {
+            old_shared->foreground = 0;
+            shared->foreground = 1;
+        }
+        SHARED_WRITE_END;
+    }
+    SHARED_WRITE_END;
+}
+
+/* keep the foreground with a queue that takes the active window of the
+ * foreground input to another thread input.  desktop->foreground_input is not a
+ * reference: when the foreground thread was attached to another thread, its old
+ * input was released and destroyed, which cleared the foreground input, and
+ * when it was detached, the foreground stayed with an input that no longer had
+ * an active window.  Either way GetForegroundWindow() returned NULL while the
+ * thread still had its active window and the X focus, until the window manager
+ * activated the window again.  The foreground thread stays the same, so the
+ * cursor clip is kept. */
+static void move_foreground_input( struct thread_input *old_input, struct thread_input *new_input )
+{
+    struct desktop *desktop = old_input->desktop;
+
+    if (old_input == new_input || !desktop || desktop->foreground_input != old_input) return;
+    if (new_input->desktop != desktop) return;
+
+    if (new_input->user_time < old_input->user_time) new_input->user_time = old_input->user_time;
+    desktop->foreground_input = new_input;
+
+    SHARED_WRITE_BEGIN( old_input->shared, input_shm_t )
+    {
+        input_shm_t *old_shared = shared;
+        SHARED_WRITE_BEGIN( new_input->shared, input_shm_t )
         {
             old_shared->foreground = 0;
             shared->foreground = 1;
@@ -1538,6 +1611,13 @@ int attach_thread_input( struct thread *thread_from, struct thread *thread_to )
         {
             struct msg_queue *queue, *next;
 
+            /* every queue of the old input moves; the foreground goes with them when
+             * their active window became the active window of the new input.  An input
+             * that has an active window of its own keeps that, and the foreground is
+             * left as it was */
+            if (old_input_shm->active && input_shm->active == old_input_shm->active)
+                move_foreground_input( old_input, input );
+
             old_input = (struct thread_input *)grab_object( old_input );
             LIST_FOR_EACH_ENTRY_SAFE( queue, next, &old_input->queues, struct msg_queue, input_entry )
             {
@@ -1608,6 +1688,9 @@ void detach_thread_input( struct thread *thread_from )
                     SHARED_WRITE_END;
                 }
                 SHARED_WRITE_END;
+
+                /* the thread takes the active window along, and the foreground with it */
+                move_foreground_input( old_input, input );
             }
             release_object( thread );
         }
@@ -2090,6 +2173,8 @@ static struct thread *get_foreground_thread( struct desktop *desktop, user_handl
         input_shm_t *input_shm = desktop->foreground_input->shared;
         if (!(window = input_shm->focus)) window = input_shm->active;
     }
+    /* mouse events have no window while the cursor is clipped */
+    if (!window) window = desktop->clip_win;
     if (window) return get_window_thread( window );
     return NULL;
 }
@@ -3900,6 +3985,49 @@ DECL_HANDLER(set_key_state)
 }
 
 
+static int allow_process_foreground( struct process *process, void *arg )
+{
+    struct desktop *desktop = arg;
+    struct thread *thread;
+
+    LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
+    {
+        if (!thread->queue || !thread->queue->input || thread->queue->input->desktop != desktop) continue;
+        thread->queue->input->user_time = monotonic_time;
+    }
+    return 0;
+}
+
+/* let another process take the foreground */
+DECL_HANDLER(allow_set_foreground)
+{
+    struct msg_queue *queue = get_current_queue();
+    struct desktop *desktop;
+    struct process *process;
+
+    if (!queue || !(desktop = get_thread_desktop( current, 0 ))) return;
+
+    /* A process passes on what it may do itself: it holds the foreground or had input after the
+     * foreground did, the check of set_foreground_window below.  The other process then counts as
+     * having had input now, which lasts until the foreground has input again.  Windows 10 fails
+     * with ERROR_ACCESS_DENIED for a process that may not take the foreground, whatever the
+     * process id, and with ERROR_INVALID_PARAMETER for a process that does not exist. */
+    if (!is_current_process_foreground( desktop ) && desktop->foreground_input &&
+        (!queue->input || queue->input->user_time < desktop->foreground_input->user_time))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+    }
+    else if (req->pid == ~0u) enum_processes( allow_process_foreground, desktop );
+    else if ((process = get_process_from_id( req->pid )))
+    {
+        allow_process_foreground( process, desktop );
+        release_object( process );
+    }
+    else set_error( STATUS_INVALID_PARAMETER );
+
+    release_object( desktop );
+}
+
 /* set the system foreground window */
 DECL_HANDLER(set_foreground_window)
 {
@@ -3910,12 +4038,58 @@ DECL_HANDLER(set_foreground_window)
 
     if (!queue || !(desktop = get_thread_desktop( current, 0 ))) return;
 
+    if (req->flags & (SET_FOREGROUND_CONFIRM | SET_FOREGROUND_ACTIVE))
+    {
+        int take;
+
+        /* SetActiveWindow() of the foreground thread, also for the window that is active already */
+        if (queue->input && queue->input == desktop->foreground_input) desktop->foreground_confirmed = 1;
+
+        /* From a thread outside the foreground input, Windows makes the window the foreground
+         * window under the rule of SetFocus() below: if the thread has not taken the foreground
+         * before, or if the thread that holds it did not confirm it.  Otherwise, and for a call
+         * from inside Wine, the window only becomes the active window of the thread, which the
+         * caller does.  Measured for the threads of one process only, so the foreground of
+         * another process stays where it is. */
+        if (!(req->flags & SET_FOREGROUND_ACTIVE) || !queue->input) goto done;
+        if (!desktop->foreground_input || desktop->foreground_input == queue->input) goto done;
+        if (queue->took_foreground && desktop->foreground_confirmed) goto done;
+        if (!(thread = get_foreground_thread( desktop, 0 ))) goto done;
+        take = thread->process == current->process;
+        release_object( thread );
+        if (!take || !(thread = get_window_thread( req->handle ))) { thread = NULL; goto done; }
+        take = thread->queue && thread->queue->input == queue->input;
+        release_object( thread );
+        thread = NULL;
+        if (!take) goto done;  /* not a window of the caller: its activation fails */
+    }
+
+    /* A thread without an active window that calls SetFocus() activates the window, and on
+     * Windows that makes it the foreground window only if the thread has not taken the
+     * foreground before (with SetFocus(), SetForegroundWindow(), by showing a window or
+     * through a click), or if the thread that holds the foreground took it with SetFocus()
+     * too and did not call SetActiveWindow() since.  Otherwise the window becomes the
+     * active window of the thread and the foreground stays where it is.  Measured for the
+     * threads of one process only, so another process is left to the checks below. */
+    if ((req->flags & SET_FOREGROUND_FOCUS) && queue->took_foreground && desktop->foreground_confirmed &&
+        desktop->foreground_input && desktop->foreground_input != queue->input &&
+        desktop->foreground_input->shared->active &&
+        (thread = get_foreground_thread( desktop, 0 )))
+    {
+        int same_process = thread->process == current->process;
+
+        release_object( thread );
+        thread = NULL;
+        if (same_process) goto done;  /* no previous window, no messages: the caller activates it */
+    }
+
     if (!(thread = make_window_foreground( desktop, req->handle, &is_desktop, &set_foreground )) ||
         !thread->queue || !thread->queue->input)
     {
-        set_win32_error( ERROR_INVALID_WINDOW_HANDLE );
+        if (!(req->flags & SET_FOREGROUND_ACTIVE)) set_win32_error( ERROR_INVALID_WINDOW_HANDLE );
         goto done;
     }
+    if (is_desktop && (req->flags & SET_FOREGROUND_ACTIVE)) goto done;
 
     if (set_foreground && !req->internal)
     {
@@ -3932,6 +4106,12 @@ DECL_HANDLER(set_foreground_window)
     reply->send_msg_old = (reply->previous && desktop->foreground_input != queue->input);
     set_foreground_input( desktop, req->internal || !is_desktop ? thread->queue->input : NULL );
     reply->send_msg_new = (desktop->foreground_input != queue->input);
+
+    /* a change that comes from the host is the user's, and counts for the thread of the window;
+     * a thread that takes the foreground with SetActiveWindow() may take it again */
+    desktop->foreground_confirmed = !(req->flags & SET_FOREGROUND_FOCUS);
+    if (req->internal) thread->queue->took_foreground = 1;
+    else queue->took_foreground = !(req->flags & SET_FOREGROUND_ACTIVE);
 
 done:
     if (thread) release_object( thread );
@@ -4139,7 +4319,7 @@ DECL_HANDLER(set_cursor)
     }
     SHARED_WRITE_END;
 
-    if (req->flags & SET_CURSOR_POS) set_cursor_pos( desktop, req->x, req->y );
+    if (req->flags & SET_CURSOR_POS) set_cursor_pos( desktop, 0, req->x, req->y );
     if (req->flags & SET_CURSOR_CLIP) set_clip_rectangle( desktop, &req->clip, req->flags, 0 );
     if (req->flags & SET_CURSOR_NOCLIP) set_clip_rectangle( desktop, NULL, SET_CURSOR_NOCLIP, 0 );
 

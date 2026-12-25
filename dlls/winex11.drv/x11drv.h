@@ -417,6 +417,8 @@ struct x11drv_thread_data
     unsigned long warp_serial;     /* serial number of last pointer warp request */
     Window   clip_window;          /* window used for cursor clipping */
     BOOL     clipping_cursor;      /* whether thread is currently clipping the cursor */
+    UINT     pressed_buttons;      /* mask of the mouse buttons that were pressed in windows of this thread */
+    BOOL     button_clipping;      /* clipping without the X input focus, until the mouse buttons are released */
     BOOL     raw_keyboard_sink;    /* root raw key events selected, see X11DRV_SetRawKeyboardSink */
     Atom    *net_supported;        /* list of _NET_SUPPORTED atoms */
     int      net_supported_count;  /* number of _NET_SUPPORTED atoms */
@@ -431,9 +433,12 @@ struct x11drv_thread_data
     struct display_state pending_state;       /* display state tracking the pending / requested state */
     struct display_state current_state;       /* display state tracking the current X11 state */
     unsigned long net_active_window_serial;   /* serial of last pending _NET_ACTIVE_WINDOW request */
-    HWND     stale_leave_hwnd;     /* window the pointer left onto a decoration the X server cannot see (Xwayland): its position is stale */
+    BOOL     net_active_window_changed;       /* _NET_ACTIVE_WINDOW changed while this thread owned the foreground window, not compared with it yet */
+    HWND     pointer_left_hwnd;    /* window the pointer left onto its frame, or to where Xwayland cannot see it */
     HWND     wm_state_update_hwnd; /* window whose state change by the window manager win32u is applying: its _NET_WM_STATE requests wait for the result */
-    POINT    stale_leave_rel;      /* where the pointer is kept instead, relative to that window's X window, just outside it */
+    POINT    pointer_left_rel;     /* where the pointer is taken to be, relative to the visible rect of that window */
+    BOOL     pointer_lost;         /* Xwayland does not see the pointer since it left that window */
+    POINT    pointer_lost_pos;     /* where Xwayland saw it last, in root window coords */
 };
 
 extern struct x11drv_thread_data *x11drv_init_thread_data(void);
@@ -539,6 +544,7 @@ enum x11drv_atoms
     XATOM__NET_WM_STATE_ABOVE,
     XATOM__NET_WM_STATE_DEMANDS_ATTENTION,
     XATOM__NET_WM_STATE_FULLSCREEN,
+    XATOM__NET_WM_STATE_HIDDEN,
     XATOM__NET_WM_STATE_MAXIMIZED_HORZ,
     XATOM__NET_WM_STATE_MAXIMIZED_VERT,
     XATOM__NET_WM_STATE_SKIP_PAGER,
@@ -701,6 +707,7 @@ struct x11drv_win_data
     UINT        is_resizable : 1; /* window is allowed to be resized by the window manager */
     UINT        black_expose_bg : 1; /* X paints an opaque black background on expose */
     UINT        wants_argb : 1; /* window needs a per-pixel alpha capable visual (ULW / DWM glass) */
+    UINT        dwm_alpha : 1; /* wants_argb comes from a request to the DWM, dwmapi can take it back */
     UINT        ulw_surface : 1; /* the window surface carries UpdateLayeredWindow() content */
     Window      embedder;       /* window id of embedder */
     Pixmap         icon_pixmap;
@@ -718,14 +725,22 @@ struct x11drv_win_data
     unsigned long mwm_hints_serial;    /* serial of last pending _MOTIF_WM_HINTS request */
     unsigned long wm_normal_hints_serial;/* serial of last pending WM_NORMAL_HINTS request */
     unsigned long configure_serial;    /* serial of last pending configure request */
+    RECT          wm_rect;             /* geometry chosen by the window manager that win32u was told to apply ... */
+    RECT          wm_rect_win32;       /* ... and the visible rect it became, rounded to the DPI of the window, empty if not (yet) known */
+    int           wm_rect_error;       /* how far the two can be apart by rounding, 0 if the DPI is not scaled */
     BOOL          wm_frame_changed;    /* decorations or _NET_WM_STATE were requested since the last configure request */
     BOOL          configure_retry;     /* the pending configure request follows such a change and may be re-issued once */
     BOOL          unmaximize_retry;    /* _NET_WM_STATE_MAXIMIZED was cleared at our request, the first config the window manager sends on its own may be answered once */
     BOOL          wm_fullscreen;       /* _NET_WM_STATE_FULLSCREEN was set by the window manager on its own, not at our request */
+    BOOL          wm_iconic;           /* IconicState was set by the window manager on its own, not at our request */
+    BOOL        wm_restored;    /* restored by the window manager, the Win32 window is still minimized */
+    BOOL          wm_hidden;           /* the window manager has set _NET_WM_STATE_HIDDEN */
     unsigned long fullscreen_dropped_serial; /* serial of a dropped _NET_WM_STATE request that asked for fullscreen */
     Window        map_predecessor;     /* owned WS_EX_APPWINDOW: X window of the win32 predecessor when the map was requested */
     HWND          zorder_transient_child; /* ownerless tool window above this one that update_zorder_transient() made transient for it */
     Window        zorder_transient_for;   /* X window update_zorder_transient() made this window transient for, 0 if none */
+    BOOL          raise_pending;       /* raise_predecessors() sent requests the stacking did not show yet ... */
+    Time          raise_user_time;     /* ... at this user time */
     BOOL          noactivate_map;      /* the last map did not ask for activation, a demands-attention state is the window manager's own */
     BOOL          flashing;            /* FlashWindowEx() asked for demands-attention */
     unsigned long net_wm_icon_serial;  /* serial of last pending _NET_WM_ICON request */
@@ -759,7 +774,7 @@ extern BOOL is_net_supported( Atom atom );
 extern Window init_clip_window(void);
 extern void window_set_user_time( struct x11drv_win_data *data, Time time, BOOL init );
 extern void window_clear_padding( struct x11drv_win_data *data );
-extern UINT get_window_net_wm_state( Display *display, Window window );
+extern UINT get_window_net_wm_state( Display *display, Window window, BOOL *hidden );
 extern void make_window_embedded( struct x11drv_win_data *data );
 extern void window_flush_wm_state_update( HWND hwnd );
 extern Window create_client_window( HWND hwnd, RECT client_rect, const XVisualInfo *visual, Colormap colormap,

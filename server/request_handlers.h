@@ -200,6 +200,7 @@ DECL_HANDLER(get_last_input_time);
 DECL_HANDLER(get_key_state);
 DECL_HANDLER(set_key_state);
 DECL_HANDLER(set_foreground_window);
+DECL_HANDLER(allow_set_foreground);
 DECL_HANDLER(set_focus_window);
 DECL_HANDLER(set_active_window);
 DECL_HANDLER(set_capture_window);
@@ -316,6 +317,7 @@ DECL_HANDLER(d3dkmt_object_open_name);
 DECL_HANDLER(d3dkmt_mutex_acquire);
 DECL_HANDLER(d3dkmt_mutex_release);
 DECL_HANDLER(set_process_dpi_awareness);
+DECL_HANDLER(get_file_users);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -513,6 +515,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_get_key_state,
     (req_handler)req_set_key_state,
     (req_handler)req_set_foreground_window,
+    (req_handler)req_allow_set_foreground,
     (req_handler)req_set_focus_window,
     (req_handler)req_set_active_window,
     (req_handler)req_set_capture_window,
@@ -629,6 +632,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_d3dkmt_mutex_acquire,
     (req_handler)req_d3dkmt_mutex_release,
     (req_handler)req_set_process_dpi_awareness,
+    (req_handler)req_get_file_users,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -1756,11 +1760,14 @@ C_ASSERT( offsetof(struct set_key_state_request, async) == 12 );
 C_ASSERT( sizeof(struct set_key_state_request) == 16 );
 C_ASSERT( offsetof(struct set_foreground_window_request, handle) == 12 );
 C_ASSERT( offsetof(struct set_foreground_window_request, internal) == 16 );
+C_ASSERT( offsetof(struct set_foreground_window_request, flags) == 20 );
 C_ASSERT( sizeof(struct set_foreground_window_request) == 24 );
 C_ASSERT( offsetof(struct set_foreground_window_reply, previous) == 8 );
 C_ASSERT( offsetof(struct set_foreground_window_reply, send_msg_old) == 12 );
 C_ASSERT( offsetof(struct set_foreground_window_reply, send_msg_new) == 16 );
 C_ASSERT( sizeof(struct set_foreground_window_reply) == 24 );
+C_ASSERT( offsetof(struct allow_set_foreground_request, pid) == 12 );
+C_ASSERT( sizeof(struct allow_set_foreground_request) == 16 );
 C_ASSERT( offsetof(struct set_focus_window_request, handle) == 12 );
 C_ASSERT( sizeof(struct set_focus_window_request) == 16 );
 C_ASSERT( offsetof(struct set_focus_window_reply, previous) == 8 );
@@ -2403,3 +2410,7 @@ C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, runtime_size) == 32 );
 C_ASSERT( sizeof(struct d3dkmt_mutex_release_request) == 40 );
 C_ASSERT( offsetof(struct set_process_dpi_awareness_request, dpi_context) == 12 );
 C_ASSERT( sizeof(struct set_process_dpi_awareness_request) == 16 );
+C_ASSERT( offsetof(struct get_file_users_request, handle) == 12 );
+C_ASSERT( sizeof(struct get_file_users_request) == 16 );
+C_ASSERT( offsetof(struct get_file_users_reply, count) == 8 );
+C_ASSERT( sizeof(struct get_file_users_reply) == 16 );

@@ -673,6 +673,16 @@ static void detach_window_thread( struct window *win )
     win->thread = NULL;
 }
 
+/* get the top-level window that a window belongs to */
+user_handle_t get_top_level_window( user_handle_t handle )
+{
+    struct window *win = get_user_object( handle, NTUSER_OBJ_WINDOW );
+
+    if (!win || is_desktop_window( win )) return 0;
+    while (win->parent && !is_desktop_window( win->parent )) win = win->parent;
+    return win->handle;
+}
+
 /* get the process owning the top window of a given desktop */
 struct process *get_top_window_owner( struct desktop *desktop )
 {
@@ -1156,6 +1166,31 @@ user_handle_t shallow_window_from_point( struct desktop *desktop, int x, int y )
     return desktop->top_window->handle;
 }
 
+/* check if a point (in absolute raw coords) is on the frame the host window manager draws for a
+ * top-level window: inside its window rect, outside its visible rect, and no other window above it */
+int is_point_on_host_frame( struct desktop *desktop, user_handle_t handle, int x, int y )
+{
+    struct window *ptr;
+
+    if (!handle || !desktop->top_window) return 0;
+
+    map_point_raw_to_virt( desktop, &x, &y );
+
+    LIST_FOR_EACH_ENTRY( ptr, &desktop->top_window->children, struct window, entry )
+    {
+        int x_child = x, y_child = y;
+
+        if (is_point_in_window( ptr, &x_child, &y_child, 0 )) return 0;
+        if (ptr->handle != handle) continue;
+        if (!(ptr->style & WS_VISIBLE) || (ptr->style & WS_MINIMIZE) || ptr->win_region) return 0;
+        x_child = x;
+        y_child = y;
+        map_dpi_point( ptr, &x_child, &y_child, 0, get_window_dpi( ptr ) );
+        return point_in_rect( &ptr->window_rect, x_child, y_child );
+    }
+    return 0;
+}
+
 /* return thread of top-most window containing point (in absolute raw coords) */
 struct thread *window_thread_from_point( user_handle_t scope, int x, int y )
 {
@@ -1327,6 +1362,33 @@ static struct region *clip_children( struct window *parent, struct window *last,
     }
     free_region( tmp );
     return region;
+}
+
+
+/* take the visible children of a window out of its update region (in window coordinates), for the
+ * copy of the window bits after a move: what the children have drawn moves along.  The update
+ * region of a window without WS_CLIPCHILDREN covers its children as well, but they have an update
+ * region of their own and are not going to repaint because of the one of the parent; the same goes
+ * for transparent children.  A child that is invalid itself repaints over the copied bits. */
+static void exclude_moved_children( struct window *win, struct region *region )
+{
+    struct region *tmp = create_empty_region();
+    struct window *ptr;
+
+    if (!tmp) return;
+    LIST_FOR_EACH_ENTRY( ptr, &win->children, struct window, entry )
+    {
+        if (!(ptr->style & WS_VISIBLE)) continue;
+        /* the bitmap of a layered child is composed over the surface, it is not in the window bits */
+        if (ptr->paint_flags & PAINT_LAYERED_BITMAP) continue;
+        set_region_rect( tmp, &ptr->visible_rect );
+        if (ptr->win_region && !intersect_window_region( tmp, ptr )) break;
+        offset_region( tmp, win->client_rect.left - win->window_rect.left,
+                       win->client_rect.top - win->window_rect.top );
+        if (!subtract_region( region, region, tmp )) break;
+        if (is_region_empty( region )) break;
+    }
+    free_region( tmp );
 }
 
 
@@ -3442,9 +3504,7 @@ DECL_HANDLER(get_update_region)
             free_region( region );
             return;
         }
-        if ((flags & UPDATE_CLIPCHILDREN) && (win->style & WS_CLIPCHILDREN))
-            clip_children( win, NULL, region, win->client_rect.left - win->window_rect.left,
-                           win->client_rect.top - win->window_rect.top );
+        if (flags & UPDATE_CLIPCHILDREN) exclude_moved_children( win, region );
         map_win_region_to_screen( win, region );
         if (!(data = get_region_data_and_free( region, get_reply_max_size(),
                                                &reply->total_size ))) return;

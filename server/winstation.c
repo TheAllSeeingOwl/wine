@@ -298,9 +298,11 @@ static struct desktop *create_desktop( const struct unicode_str *name, unsigned 
             desktop->global_hooks = NULL;
             desktop->close_timeout = NULL;
             desktop->foreground_input = NULL;
+            desktop->foreground_confirmed = 0;
             desktop->users = 0;
             list_init( &desktop->threads );
             desktop->clip_flags = 0;
+            desktop->clip_win = 0;
             desktop->cursor_win = 0;
             desktop->alt_pressed = 0;
             memset( &desktop->key_repeat, 0, sizeof(desktop->key_repeat) );
