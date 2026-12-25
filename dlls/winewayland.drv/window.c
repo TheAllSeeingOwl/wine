@@ -105,12 +105,33 @@ static void wayland_win_data_clear_xdg_parent(struct wayland_win_data *data)
 }
 
 /***********************************************************************
+ *           wayland_win_data_clear_popups
+ *
+ * The compositor requires that popups are gone before their parent, clear those
+ * of a window whose surface is going to lose its role. Called with the win_data
+ * lock held.
+ */
+void wayland_win_data_clear_popups(struct wayland_win_data *data)
+{
+    struct wayland_win_data *other;
+
+    RB_FOR_EACH_ENTRY(other, &win_data_rb, struct wayland_win_data, entry)
+    {
+        if (other == data || !other->wayland_surface || !wayland_surface_is_popup(other->wayland_surface)) continue;
+        if (other->wayland_surface->toplevel_hwnd != data->hwnd) continue;
+        TRACE("hwnd=%p popup=%p\n", data->hwnd, other->hwnd);
+        wayland_surface_close_popup(other->wayland_surface);
+    }
+}
+
+/***********************************************************************
  *           wayland_win_data_destroy
  */
 static void wayland_win_data_destroy(struct wayland_win_data *data)
 {
     TRACE("hwnd=%p\n", data->hwnd);
 
+    wayland_win_data_clear_popups(data);
     wayland_win_data_clear_xdg_parent(data);
     rb_remove(&win_data_rb, &data->entry);
 
@@ -170,7 +191,8 @@ static void wayland_win_data_get_config(struct wayland_win_data *data,
     enum wayland_surface_config_state window_state = 0;
     DWORD style;
 
-    conf->rect = data->rects.window;
+    /* The window frame isn't part of the surface when the compositor draws it. */
+    conf->rect = data->rects.visible;
     conf->client_rect = data->rects.client;
     style = NtUserGetWindowLongW(data->hwnd, GWL_STYLE);
 
@@ -194,6 +216,8 @@ static void wayland_win_data_get_config(struct wayland_win_data *data,
     conf->state = window_state;
     conf->visible = (style & WS_VISIBLE) == WS_VISIBLE;
     conf->managed = data->managed;
+    /* Keep asking after a refusal, so that the last reply always matches the last request. */
+    conf->decorated = data->client_decorations || !EqualRect(&data->rects.window, &data->rects.visible);
 }
 
 static void reapply_cursor_clipping(void)
@@ -204,12 +228,61 @@ static void reapply_cursor_clipping(void)
     NtUserSetThreadDpiAwarenessContext(context);
 }
 
-static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *data, struct wayland_surface *toplevel_surface)
+/* The toplevel that a surface belongs to. Called with the win_data lock held. */
+static struct wayland_win_data *get_root_data(struct wayland_win_data *data)
+{
+    struct wayland_surface *surface;
+    UINT depth;
+
+    for (depth = 0; depth < 8 && data && (surface = data->wayland_surface); depth++)
+    {
+        if (surface->role != WAYLAND_SURFACE_ROLE_SUBSURFACE && surface->role != WAYLAND_SURFACE_ROLE_POPUP)
+            return data;
+        data = wayland_win_data_get_nolock(surface->toplevel_hwnd);
+    }
+    return NULL;
+}
+
+static struct wayland_surface *get_mapped_toplevel(struct wayland_win_data *data)
+{
+    struct wayland_surface *surface;
+
+    if (!data || !(surface = data->wayland_surface)) return NULL;
+    if (!wayland_surface_is_toplevel(surface) || !surface->content_width) return NULL;
+    return surface;
+}
+
+/* Finds the surface that can be the parent of a popup. It has to be mapped, and it is always
+ * a toplevel: the windows of nested menus don't depend on each other, but a popup would have
+ * to go before the one that is its parent. Called with the win_data lock held. */
+static struct wayland_surface *get_popup_parent(struct wayland_win_data *data, struct wayland_win_data *owner_data)
+{
+    struct wayland_win_data *root_data;
+
+    if (xdg_wm_base_get_version(process_wayland.xdg_wm_base) < 3 || data->popup_refused) return NULL;
+    if (IsRectEmpty(&data->rects.visible)) return NULL;
+    if (!owner_data || !(root_data = get_root_data(owner_data)) || root_data == data) return NULL;
+    return get_mapped_toplevel(root_data);
+}
+
+/* The surface of a window is going to be destroyed, detach the client surfaces that are
+ * on it, so that they get attached to the new one. Called with the win_data lock held. */
+static void wayland_win_data_detach_clients(struct wayland_win_data *data)
+{
+    struct wayland_win_data *other;
+
+    RB_FOR_EACH_ENTRY(other, &win_data_rb, struct wayland_win_data, entry)
+        if (other->client_surface && other->client_surface->toplevel == data->hwnd)
+            wayland_client_surface_attach(other->client_surface, NULL);
+}
+
+static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *data, struct wayland_surface *toplevel_surface,
+                                                    struct wayland_surface *popup_parent)
 {
     struct wayland_client_surface *client = data->client_surface;
     struct wayland_surface *surface;
     enum wayland_surface_role role;
-    BOOL visible;
+    BOOL visible, had_role, had_contents = FALSE;
     DWORD exstyle = NtUserGetWindowLongW(data->hwnd, GWL_EXSTYLE);
     struct wl_region *input_region;
 
@@ -219,13 +292,24 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
                (!(exstyle & WS_EX_LAYERED) || data->layered_attribs_set);
 
     if (!visible) role = WAYLAND_SURFACE_ROLE_NONE;
+    else if (popup_parent) role = WAYLAND_SURFACE_ROLE_POPUP;
     else if (toplevel_surface) role = WAYLAND_SURFACE_ROLE_SUBSURFACE;
+    /* Some toolkits show their popups as a single pixel, scaled by the DPI, before they give them a
+     * size and position. As a toplevel they would show up and take the focus for a moment. */
+    else if (!data->managed && data->rects.window.right - data->rects.window.left <= 8 &&
+             data->rects.window.bottom - data->rects.window.top <= 8) role = WAYLAND_SURFACE_ROLE_NONE;
     else role = WAYLAND_SURFACE_ROLE_TOPLEVEL;
 
+    /* The window is only painted again if it was hidden, but not by UpdateLayeredWindow. */
+    if ((surface = data->wayland_surface)) had_contents = surface->content_width || surface->needs_expose;
+    if (data->update_layered && data->window_contents) had_contents = TRUE;
+
     /* we can temporarily clear the role of a surface but cannot assign a different one after it's set */
-    if ((surface = data->wayland_surface) && role && surface->role && surface->role != role)
+    if (surface && role && surface->role && surface->role != role)
     {
-        if (client) wayland_client_surface_attach(client, NULL);
+        TRACE("hwnd=%p role %u -> %u\n", data->hwnd, surface->role, role);
+        wayland_win_data_clear_popups(data);
+        wayland_win_data_detach_clients(data);
         wayland_surface_destroy(data->wayland_surface);
         data->wayland_surface = NULL;
     }
@@ -240,24 +324,36 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     wl_surface_set_input_region(surface->wl_surface, input_region);
     if (input_region) wl_region_destroy(input_region);
 
+    /* The role setup and the client surface position depend on the window config. */
+    wayland_win_data_get_config(data, &surface->window);
+
     /* If the window is a visible toplevel make it a wayland
      * xdg_toplevel. Otherwise keep it role-less to avoid polluting the
      * compositor with empty xdg_toplevels. */
     switch (role)
     {
     case WAYLAND_SURFACE_ROLE_NONE:
+        wayland_win_data_clear_popups(data);
         wayland_surface_clear_role(surface);
+        data->popup_refused = FALSE;
         break;
     case WAYLAND_SURFACE_ROLE_TOPLEVEL:
         wayland_surface_make_toplevel(surface);
+        wayland_surface_update_decoration(surface);
         break;
     case WAYLAND_SURFACE_ROLE_SUBSURFACE:
+        had_role = surface->wl_subsurface && surface->toplevel_hwnd == toplevel_surface->hwnd;
         wayland_surface_make_subsurface(surface, toplevel_surface);
+        if (!had_role) surface->needs_expose = had_contents;
+        break;
+    case WAYLAND_SURFACE_ROLE_POPUP:
+        had_role = surface->xdg_popup && surface->toplevel_hwnd == popup_parent->hwnd;
+        wayland_surface_make_popup(surface, popup_parent);
+        if (!had_role) surface->needs_expose = had_contents;
         break;
     }
 
     if (visible && client) wayland_client_surface_attach(client, data->hwnd);
-    wayland_win_data_get_config(data, &surface->window);
 
     /* Size/position changes affect the effective pointer constraint, so update
      * it as needed. */
@@ -321,6 +417,7 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
 static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
 {
     struct wayland_surface *surface = data->wayland_surface;
+    struct wayland_win_data *parent_data;
 
     switch (surface->role)
     {
@@ -336,6 +433,13 @@ static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
          * we use the config fields to mark them as updated. */
         surface->processing.serial = 1;
         surface->processing.processed = TRUE;
+        /* Apps don't repaint windows that they only move, or that are off screen. */
+        if (surface->content_width) wayland_surface_reconfigure(surface);
+        break;
+    case WAYLAND_SURFACE_ROLE_POPUP:
+        if ((parent_data = wayland_win_data_get_nolock(surface->toplevel_hwnd)) && parent_data->wayland_surface)
+            wayland_surface_update_popup_position(surface, parent_data->wayland_surface);
+        if (surface->content_width) wayland_surface_reconfigure(surface);
         break;
     }
 
@@ -395,15 +499,6 @@ static UINT get_window_owners(HWND hwnd, HWND owners[MAX_OWNERS])
 
     while (count < MAX_OWNERS && (hwnd = NtUserGetWindowRelative(hwnd, GW_OWNER))) owners[count++] = hwnd;
     return count;
-}
-
-static struct wayland_surface *get_mapped_toplevel(struct wayland_win_data *data)
-{
-    struct wayland_surface *surface;
-
-    if (!data || !(surface = data->wayland_surface)) return NULL;
-    if (!wayland_surface_is_toplevel(surface) || !surface->content_width) return NULL;
-    return surface;
 }
 
 /***********************************************************************
@@ -505,6 +600,104 @@ static inline HWND get_active_window(void)
     return NtUserGetGUIThreadInfo(GetCurrentThreadId(), &info) ? info.hwndActive : 0;
 }
 
+/* Finds the window that a popup without an owner belongs to: the topmost toplevel
+ * of this process that it touches, or the one of a popup that it touches.
+ *
+ * win32u only looks at the pixel next to the top left corner of the popup. It
+ * doesn't see the frame that the compositor draws there, and may find a drop
+ * shadow window that isn't shown yet. */
+static HWND find_adjacent_toplevel(HWND hwnd, const RECT *rect)
+{
+    RECT area = *rect, tmp;
+    struct wayland_win_data *data, *root;
+    HWND *list, ret = 0;
+    UINT i;
+
+    if (!(list = build_hwnd_list())) return 0;
+
+    InflateRect(&area, 1, 1);
+    for (i = 0; !ret && list[i] != HWND_BOTTOM; i++)
+    {
+        if (list[i] == hwnd || !(data = wayland_win_data_get(list[i]))) continue;
+        /* Only return real toplevels, so that popups can't become parents of each other. */
+        if (data->wayland_surface && intersect_rect(&tmp, &area, &data->rects.window) && (root = get_root_data(data)) &&
+            root->hwnd != hwnd && root->managed && wayland_surface_is_toplevel(root->wayland_surface))
+            ret = root->hwnd;
+        wayland_win_data_release(data);
+    }
+
+    free(list);
+    return ret;
+}
+
+/* Whether a window is above the toplevel that another window belongs to. Drop shadow windows
+ * of a toplevel are below it, they aren't popups. */
+static BOOL is_above_toplevel(HWND hwnd, HWND other)
+{
+    struct wayland_win_data *data, *root;
+    HWND *list, toplevel = 0;
+    BOOL ret = FALSE;
+    UINT i;
+
+    if (!(data = wayland_win_data_get(other))) return FALSE;
+    if ((root = get_root_data(data))) toplevel = root->hwnd;
+    wayland_win_data_release(data);
+
+    if (!toplevel || toplevel == hwnd || !(list = build_hwnd_list())) return FALSE;
+    for (i = 0; list[i] != HWND_BOTTOM && list[i] != toplevel; i++)
+        if ((ret = list[i] == hwnd)) break;
+    free(list);
+    return ret;
+}
+
+static void update_window_role(HWND hwnd)
+{
+    NtUserSetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER |
+                       SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+}
+
+/***********************************************************************
+ *           wayland_update_popups
+ *
+ * A toplevel was mapped: only now its popups can be created, and those that went
+ * away with it can come back. Or it got the focus: try again to show the popups that
+ * the compositor closed.
+ */
+static void wayland_update_popups(HWND hwnd, BOOL mapped)
+{
+    struct wayland_win_data *data;
+    struct wayland_surface *surface;
+    HWND *list;
+    UINT i;
+    BOOL update;
+
+    if (!(list = build_hwnd_list())) return;
+
+    for (i = 0; list[i] != HWND_BOTTOM; i++)
+    {
+        if (!(data = wayland_win_data_get(list[i]))) continue;
+        surface = data->wayland_surface;
+        update = surface && surface->window.visible &&
+                 ((surface->role == WAYLAND_SURFACE_ROLE_POPUP && !surface->xdg_popup) ||
+                  (surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE && surface->toplevel_hwnd == hwnd &&
+                   (mapped || data->popup_refused)));
+        if (update) data->popup_refused = FALSE;
+        wayland_win_data_release(data);
+
+        if (update) update_window_role(list[i]);
+    }
+
+    free(list);
+}
+
+static BOOL has_surface_role(HWND hwnd)
+{
+    struct wayland_win_data *data = wayland_win_data_get(hwnd);
+    BOOL ret = data && data->wayland_surface && data->wayland_surface->role;
+    if (data) wayland_win_data_release(data);
+    return ret;
+}
+
 /***********************************************************************
  *		is_window_managed
  *
@@ -554,6 +747,40 @@ void WAYLAND_DestroyWindow(HWND hwnd)
 }
 
 /***********************************************************************
+ *           WAYLAND_GetWindowStyleMasks
+ *
+ * Returns the styles of the window frame parts that the compositor draws.
+ */
+BOOL WAYLAND_GetWindowStyleMasks(HWND hwnd, UINT style, UINT ex_style, UINT *style_mask, UINT *ex_style_mask)
+{
+    struct wayland_win_data *data;
+    BOOL client_decorations;
+
+    *style_mask = *ex_style_mask = 0;
+
+    if (!process_wayland.zxdg_decoration_manager_v1) return TRUE;
+    if (ex_style & WS_EX_LAYERED) return TRUE;
+    /* Only windows that are always managed, see is_window_managed(). */
+    if ((style & WS_CAPTION) != WS_CAPTION && !(style & WS_THICKFRAME)) return TRUE;
+
+    if ((data = wayland_win_data_get(hwnd)))
+    {
+        client_decorations = data->client_decorations;
+        wayland_win_data_release(data);
+        if (client_decorations) return TRUE;
+    }
+
+    *style_mask = WS_DLGFRAME | WS_THICKFRAME;
+    *ex_style_mask = WS_EX_DLGMODALFRAME;
+    if ((style & WS_CAPTION) == WS_CAPTION)
+    {
+        *style_mask |= WS_CAPTION;
+        *ex_style_mask |= WS_EX_TOOLWINDOW;
+    }
+    return TRUE;
+}
+
+/***********************************************************************
  *           WAYLAND_WindowPosChanging
  */
 BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects)
@@ -575,12 +802,12 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
 void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                               const struct window_rects *new_rects, struct window_surface *surface)
 {
-    HWND toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
-    struct wayland_surface *toplevel_surface;
+    HWND parent, toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
+    struct wayland_surface *toplevel_surface, *popup_parent = NULL;
     struct wayland_client_surface *client;
     struct wayland_win_data *data, *toplevel_data;
     BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
-    BOOL had_toplevel, update_parents = FALSE;
+    BOOL had_toplevel, update_parents = FALSE, above = FALSE, expose = FALSE;
     HWND owners[MAX_OWNERS];
     UINT owner_count = 0;
 
@@ -589,13 +816,25 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     /* Get the managed state with win_data unlocked, as is_window_managed
      * may need to query win_data information about other HWNDs and thus
      * acquire the lock itself internally. */
-    if (!(managed = is_window_managed(hwnd, swp_flags, fullscreen)) && surface) toplevel = owner_hint;
+    if (!(managed = is_window_managed(hwnd, swp_flags, fullscreen)) && surface)
+    {
+        toplevel = owner_hint;
+        if (!has_surface_role(toplevel) && (parent = find_adjacent_toplevel(hwnd, &new_rects->window)))
+            toplevel = parent;
+        above = toplevel && is_above_toplevel(hwnd, toplevel);
+    }
     if (managed) owner_count = get_window_owners(hwnd, owners);
 
     if (!(data = wayland_win_data_get(hwnd))) return;
     had_toplevel = data->wayland_surface && wayland_surface_is_toplevel(data->wayland_surface);
     toplevel_data = toplevel && toplevel != hwnd ? wayland_win_data_get_nolock(toplevel) : NULL;
     toplevel_surface = toplevel_data ? toplevel_data->wayland_surface : NULL;
+    /* A closed popup can't have subsurfaces. */
+    if (toplevel_surface && toplevel_surface->role == WAYLAND_SURFACE_ROLE_POPUP && !toplevel_surface->xdg_popup)
+    {
+        toplevel_data = get_root_data(toplevel_data);
+        toplevel_surface = toplevel_data && toplevel_data != data ? toplevel_data->wayland_surface : NULL;
+    }
 
     data->rects = *new_rects;
     data->is_fullscreen = fullscreen;
@@ -613,13 +852,23 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
 
         if (data->wayland_surface)
         {
+            wayland_win_data_clear_popups(data);
             wayland_surface_destroy(data->wayland_surface);
             data->wayland_surface = NULL;
         }
     }
-    else if (wayland_win_data_create_wayland_surface(data, toplevel_surface))
+    else
     {
-        wayland_win_data_update_wayland_state(data);
+        if (above) popup_parent = get_popup_parent(data, toplevel_data);
+        if (wayland_win_data_create_wayland_surface(data, toplevel_surface, popup_parent))
+        {
+            wayland_win_data_update_wayland_state(data);
+            if (data->wayland_surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE)
+            {
+                expose = data->wayland_surface->needs_expose;
+                data->wayland_surface->needs_expose = FALSE;
+            }
+        }
     }
 
     if (data->wayland_surface && wayland_surface_is_toplevel(data->wayland_surface))
@@ -639,6 +888,26 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     wayland_win_data_release(data);
 
     if (update_parents) NtUserPostMessage(hwnd, WM_WAYLAND_UPDATE_XDG_PARENTS, 0, 0);
+    if (expose) NtUserExposeWindowSurface(hwnd, 0, NULL, 0);
+}
+
+/***********************************************************************
+ *           move_rect_into_virtual_screen
+ *
+ * The position of a toplevel on the desktop is unknown, but win32 keeps the
+ * cursor within the virtual screen, so parts of a window that are outside of it
+ * can't be clicked. Returns whether the rect had to be moved.
+ */
+static BOOL move_rect_into_virtual_screen(RECT *rect)
+{
+    RECT screen = NtUserGetVirtualScreenRect(MDT_RAW_DPI);
+    int dx, dy;
+
+    /* The top left corner takes precedence if the rect doesn't fit. */
+    dx = max(min(0, screen.right - rect->right), screen.left - rect->left);
+    dy = max(min(0, screen.bottom - rect->bottom), screen.top - rect->top);
+    OffsetRect(rect, dx, dy);
+    return dx || dy;
 }
 
 static void wayland_configure_window(HWND hwnd)
@@ -664,8 +933,14 @@ static void wayland_configure_window(HWND hwnd)
 
     if (!wayland_surface_is_toplevel(surface))
     {
+        BOOL needs_contents = wayland_surface_is_popup(surface) && surface->needs_contents;
+        BOOL needs_role = surface->role == WAYLAND_SURFACE_ROLE_POPUP && !surface->xdg_popup;
+
         TRACE("missing xdg_toplevel, returning\n");
+        surface->needs_contents = FALSE;
         wayland_win_data_release(data);
+        if (needs_contents) ensure_window_surface_contents(hwnd);
+        if (needs_role) update_window_role(hwnd);
         return;
     }
 
@@ -731,8 +1006,17 @@ static void wayland_configure_window(HWND hwnd)
         flags |= SWP_NOSIZE;
     }
 
-    wayland_surface_coords_to_window(surface, width, height,
-                                     &window_width, &window_height);
+    /* Don't let rounding change the size if the compositor just confirms it. */
+    if (width == window_surf_width && height == window_surf_height)
+    {
+        window_width = surface->window.rect.right - surface->window.rect.left;
+        window_height = surface->window.rect.bottom - surface->window.rect.top;
+    }
+    else
+    {
+        wayland_surface_coords_to_window(surface, width, height,
+                                         &window_width, &window_height);
+    }
 
     /* Detect a restore from an application-initiated minimize: the last
      * requested config placed the window at the offscreen sentinel position
@@ -741,8 +1025,8 @@ static void wayland_configure_window(HWND hwnd)
      * Win32 runs the full restore sequence (clearing WS_MINIMIZE, restoring
      * position/size, sending WM_SIZE, etc.), which triggers a new configure
      * cycle. */
-    restoring_from_minimize = surface->window.rect.left <= -32000 &&
-                              surface->window.rect.top  <= -32000 &&
+    restoring_from_minimize = data->rects.window.left <= -32000 &&
+                              data->rects.window.top  <= -32000 &&
                               surface->window.minimized;
     if (restoring_from_minimize)
     {
@@ -757,7 +1041,9 @@ static void wayland_configure_window(HWND hwnd)
     }
 
     SetRect(&rect, 0, 0, window_width, window_height);
-    OffsetRect(&rect, data->rects.window.left, data->rects.window.top);
+    OffsetRect(&rect, data->rects.visible.left, data->rects.visible.top);
+    if (IsRectEmpty(&rect) || !move_rect_into_virtual_screen(&rect)) flags |= SWP_NOMOVE;
+    rect = window_rect_from_visible(&data->rects, rect);
 
     wayland_win_data_release(data);
 
@@ -766,7 +1052,7 @@ static void wayland_configure_window(HWND hwnd)
     if (needs_enter_size_move) send_message(hwnd, WM_ENTERSIZEMOVE, 0, 0);
     if (needs_exit_size_move) send_message(hwnd, WM_EXITSIZEMOVE, 0, 0);
 
-    flags |= SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE;
+    flags |= SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
     if (window_width == 0 || window_height == 0) flags |= SWP_NOSIZE;
 
     style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
@@ -802,9 +1088,15 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_WAYLAND_SET_FOREGROUND:
         NtUserSetForegroundWindowInternal(hwnd);
+        wayland_update_popups(hwnd, FALSE);
         return 0;
     case WM_WAYLAND_UPDATE_XDG_PARENTS:
         wayland_update_xdg_parents();
+        wayland_update_popups(hwnd, TRUE);
+        return 0;
+    case WM_WAYLAND_UPDATE_DECORATIONS:
+        NtUserSetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER |
+                           SWP_NOACTIVATE | SWP_FRAMECHANGED);
         return 0;
     default:
         FIXME("got window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (long)wp, lp);
@@ -829,6 +1121,7 @@ void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWO
 
     if (!(data = wayland_win_data_get(hwnd))) return;
     data->layered_attribs_set = TRUE;
+    data->update_layered = FALSE;
     wayland_win_data_release(data);
 }
 
@@ -887,7 +1180,10 @@ void WAYLAND_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style)
 
     /* Changing WS_EX_LAYERED resets attributes */
     if (offset == GWL_EXSTYLE && (changed & WS_EX_LAYERED))
+    {
         data->layered_attribs_set = FALSE;
+        data->update_layered = FALSE;
+    }
 
     wayland_win_data_release(data);
 }

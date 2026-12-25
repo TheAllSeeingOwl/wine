@@ -39,7 +39,7 @@ static void xdg_surface_handle_configure(void *private, struct xdg_surface *xdg_
 {
     struct wayland_surface *surface;
     BOOL should_post = FALSE, initial_configure = FALSE;
-    struct wayland_win_data *data;
+    struct wayland_win_data *data, *parent_data;
     HWND hwnd = private;
 
     TRACE("serial=%u\n", serial);
@@ -59,6 +59,26 @@ static void xdg_surface_handle_configure(void *private, struct xdg_surface *xdg_
         surface->pending.serial = serial;
         surface->requested = surface->pending;
         memset(&surface->pending, 0, sizeof(surface->pending));
+    }
+    else if (surface && wayland_surface_is_popup(surface) && surface->xdg_surface == xdg_surface)
+    {
+        /* The compositor doesn't choose the size or state of popups, so there is
+         * nothing for the window to do. */
+        should_post = surface->current.serial == 0;
+        surface->current.serial = serial;
+        xdg_surface_ack_configure(xdg_surface, serial);
+        if (should_post)
+        {
+            /* Only send contents again that are known to be valid, the window may not be
+             * painted yet. What it painted in the meantime is still to be flushed, which
+             * its thread does after the message. */
+            initial_configure = surface->needs_expose;
+            surface->needs_expose = FALSE;
+            if ((parent_data = wayland_win_data_get_nolock(surface->toplevel_hwnd)) && parent_data->wayland_surface)
+                wayland_surface_update_popup_position(surface, parent_data->wayland_surface);
+        }
+        else wl_surface_commit(surface->wl_surface); /* a new position applies now */
+        wl_display_flush(process_wayland.wl_display);
     }
 
     wayland_win_data_release(data);
@@ -138,11 +158,57 @@ static const struct xdg_toplevel_listener xdg_toplevel_listener =
     xdg_toplevel_handle_close
 };
 
+static void xdg_popup_handle_configure(void *private, struct xdg_popup *xdg_popup,
+                                       int32_t x, int32_t y, int32_t width, int32_t height)
+{
+    TRACE("hwnd=%p %d,%d+%dx%d\n", private, x, y, width, height);
+}
+
+static void xdg_popup_handle_popup_done(void *private, struct xdg_popup *xdg_popup)
+{
+    struct wayland_win_data *data;
+    struct wayland_surface *surface;
+    HWND hwnd = private;
+    BOOL refused = FALSE;
+
+    TRACE("hwnd=%p\n", hwnd);
+
+    if (!(data = wayland_win_data_get(hwnd))) return;
+
+    /* We don't grab, so this isn't the user closing a menu. We also remove popups before their
+     * parent, so either the compositor doesn't want it there, or it closes all popups when the
+     * focus changes, e.g., sway. The window is still open, use a subsurface instead. */
+    if ((surface = data->wayland_surface) && wayland_surface_is_popup(surface) && surface->xdg_popup == xdg_popup)
+    {
+        wayland_surface_close_popup(surface);
+        data->popup_refused = refused = TRUE;
+    }
+
+    wayland_win_data_release(data);
+
+    if (refused) NtUserPostMessage(hwnd, WM_WAYLAND_CONFIGURE, 0, 0);
+}
+
+static void xdg_popup_handle_repositioned(void *private, struct xdg_popup *xdg_popup, uint32_t token)
+{
+    TRACE("hwnd=%p\n", private);
+}
+
+static const struct xdg_popup_listener xdg_popup_listener =
+{
+    xdg_popup_handle_configure,
+    xdg_popup_handle_popup_done,
+    xdg_popup_handle_repositioned
+};
+
+/* The scale the compositor last told for a toplevel, protected by the win_data lock. */
+static double last_toplevel_scale;
+
 void wp_fractional_scale_handle_scale(void* user_data,
                                       struct wp_fractional_scale_v1 *fractional_scale_v1,
                                       uint32_t scale_fixed)
 {
-    struct wayland_win_data *data;
+    struct wayland_win_data *data, *parent_data;
     struct wayland_client_surface *client;
     struct wayland_surface *surface;
     double scale = scale_fixed / 120.0;
@@ -151,7 +217,8 @@ void wp_fractional_scale_handle_scale(void* user_data,
     TRACE("hwnd=%p scale=%lf\n", hwnd, scale);
 
     if (!(data = wayland_win_data_get(hwnd))) return;
-    if (!(surface = data->wayland_surface) || scale == surface->window.scale)
+    if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface)) last_toplevel_scale = scale;
+    if (!surface || scale == surface->window.scale)
     {
         wayland_win_data_release(data);
         return;
@@ -168,6 +235,11 @@ void wp_fractional_scale_handle_scale(void* user_data,
     {
         surface->processing.serial = 1;
         surface->processing.processed = TRUE;
+    }
+    else if (wayland_surface_is_popup(surface) &&
+             (parent_data = wayland_win_data_get_nolock(surface->toplevel_hwnd)) && parent_data->wayland_surface)
+    {
+        wayland_surface_update_popup_position(surface, parent_data->wayland_surface);
     }
 
     wayland_win_data_release(data);
@@ -283,6 +355,38 @@ void wayland_surface_destroy(struct wayland_surface *surface)
     free(surface);
 }
 
+/**********************************************************************
+ *          wayland_guess_toplevel_scale
+ *
+ * The compositor tells the scale of a toplevel only after it was mapped, but the
+ * size it configures the toplevel with is based on the first size we use. Start
+ * with the likely scale, or the window grows when the actual one arrives.
+ */
+static double wayland_guess_toplevel_scale(void)
+{
+    struct wayland_output *output;
+    double scale = last_toplevel_scale;
+    int mode_size, logical_size;
+
+    if (!process_wayland.wp_fractional_scale_manager_v1) return 1.0;
+    if (scale) return scale;
+
+    pthread_mutex_lock(&process_wayland.output_mutex);
+    wl_list_for_each(output, &process_wayland.output_list, link)
+    {
+        if (!output->current.current_mode || !output->current.logical_w || !output->current.logical_h) continue;
+        /* The mode isn't rotated, the logical size is. */
+        mode_size = max(output->current.current_mode->width, output->current.current_mode->height);
+        logical_size = max(output->current.logical_w, output->current.logical_h);
+        /* The protocol has scales in steps of 1/120. */
+        scale = round(120.0 * mode_size / logical_size) / 120.0;
+        break;
+    }
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+
+    return scale ? scale : 1.0;
+}
+
 static void wayland_surface_init_fractional_scale(struct wayland_surface *surface,
                                                   double initial_scale)
 {
@@ -303,6 +407,57 @@ static void wayland_surface_init_fractional_scale(struct wayland_surface *surfac
         surface->wp_fractional_scale_v1,
         &wp_fractional_scale_listener,
         surface->hwnd);
+}
+
+static void zxdg_toplevel_decoration_v1_handle_configure(void *private,
+                                                         struct zxdg_toplevel_decoration_v1 *decoration,
+                                                         uint32_t mode)
+{
+    struct wayland_surface *surface;
+    struct wayland_win_data *data;
+    BOOL client_decorations, changed = FALSE;
+    HWND hwnd = private;
+
+    TRACE("hwnd=%p mode=%u\n", hwnd, mode);
+
+    if (!(data = wayland_win_data_get(hwnd))) return;
+
+    if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface) &&
+        surface->zxdg_toplevel_decoration_v1 == decoration)
+    {
+        client_decorations = surface->decoration_mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE &&
+                             mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+        changed = data->client_decorations != client_decorations;
+        data->client_decorations = client_decorations;
+    }
+
+    wayland_win_data_release(data);
+
+    /* Draw the window frame ourselves if the compositor isn't going to. */
+    if (changed) NtUserPostMessage(hwnd, WM_WAYLAND_UPDATE_DECORATIONS, 0, 0);
+}
+
+static const struct zxdg_toplevel_decoration_v1_listener zxdg_toplevel_decoration_v1_listener =
+{
+    zxdg_toplevel_decoration_v1_handle_configure
+};
+
+/**********************************************************************
+ *          wayland_surface_update_decoration
+ *
+ * Tells the compositor whether it should draw the frame of a toplevel.
+ */
+void wayland_surface_update_decoration(struct wayland_surface *surface)
+{
+    uint32_t mode = surface->window.decorated ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE :
+                                                ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+
+    if (!surface->zxdg_toplevel_decoration_v1 || surface->decoration_mode == mode) return;
+
+    TRACE("hwnd=%p mode=%u\n", surface->hwnd, mode);
+
+    surface->decoration_mode = mode;
+    zxdg_toplevel_decoration_v1_set_mode(surface->zxdg_toplevel_decoration_v1, mode);
 }
 
 /**********************************************************************
@@ -331,6 +486,20 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
     if (!surface->xdg_toplevel) goto err;
     xdg_toplevel_add_listener(surface->xdg_toplevel, &xdg_toplevel_listener, surface->hwnd);
 
+    if (process_wayland.zxdg_decoration_manager_v1)
+    {
+        surface->zxdg_toplevel_decoration_v1 =
+            zxdg_decoration_manager_v1_get_toplevel_decoration(process_wayland.zxdg_decoration_manager_v1,
+                                                               surface->xdg_toplevel);
+        if (surface->zxdg_toplevel_decoration_v1)
+        {
+            zxdg_toplevel_decoration_v1_add_listener(surface->zxdg_toplevel_decoration_v1,
+                                                     &zxdg_toplevel_decoration_v1_listener,
+                                                     surface->hwnd);
+            wayland_surface_update_decoration(surface);
+        }
+    }
+
     if (process_name)
         xdg_toplevel_set_app_id(surface->xdg_toplevel, process_name);
 
@@ -340,7 +509,7 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
 
     wayland_surface_assign_icon(surface);
 
-    wayland_surface_init_fractional_scale(surface, 1.0);
+    wayland_surface_init_fractional_scale(surface, wayland_guess_toplevel_scale());
 
     wl_surface_commit(surface->wl_surface);
     wl_display_flush(process_wayland.wl_display);
@@ -396,6 +565,133 @@ err:
 }
 
 /**********************************************************************
+ *          wayland_surface_create_positioner
+ *
+ * Creates a positioner for the popup_rect of a popup.
+ */
+static struct xdg_positioner *wayland_surface_create_positioner(struct wayland_surface *surface,
+                                                                struct wayland_surface *parent)
+{
+    const RECT *rect = &surface->popup_rect;
+    struct xdg_positioner *positioner;
+    int x, y;
+
+    if (!(positioner = xdg_wm_base_create_positioner(process_wayland.xdg_wm_base))) return NULL;
+
+    /* The anchor has to be within the parent geometry, the popup doesn't. */
+    x = max(0, min(rect->left, parent->geometry.right - parent->geometry.left - 1));
+    y = max(0, min(rect->top, parent->geometry.bottom - parent->geometry.top - 1));
+
+    xdg_positioner_set_size(positioner, rect->right - rect->left, rect->bottom - rect->top);
+    xdg_positioner_set_anchor_rect(positioner, x, y, 1, 1);
+    xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+    xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+    xdg_positioner_set_offset(positioner, rect->left - x, rect->top - y);
+
+    return positioner;
+}
+
+static void wayland_surface_get_popup_rect(struct wayland_surface *surface,
+                                           struct wayland_surface *parent, RECT *rect)
+{
+    const RECT *window = &surface->window.rect, *parent_window = &parent->window.rect;
+    int x, y, width, height;
+
+    wayland_surface_coords_from_window(parent, window->left - parent_window->left,
+                                       window->top - parent_window->top, &x, &y);
+    wayland_surface_coords_from_window(surface, window->right - window->left,
+                                       window->bottom - window->top, &width, &height);
+    SetRect(rect, 0, 0, max(1, width), max(1, height));
+    OffsetRect(rect, x - parent->geometry.left, y - parent->geometry.top);
+}
+
+/**********************************************************************
+ *          wayland_surface_update_popup_position
+ *
+ * Asks the compositor to move a popup to where its window is.
+ */
+void wayland_surface_update_popup_position(struct wayland_surface *surface,
+                                           struct wayland_surface *parent)
+{
+    struct xdg_positioner *positioner;
+    RECT rect;
+
+    /* The position is checked again after the initial configure. */
+    if (!wayland_surface_is_popup(surface) || !surface->current.serial) return;
+
+    wayland_surface_get_popup_rect(surface, parent, &rect);
+    if (EqualRect(&rect, &surface->popup_rect)) return;
+
+    TRACE("hwnd=%p rect=%s\n", surface->hwnd, wine_dbgstr_rect(&rect));
+
+    surface->popup_rect = rect;
+    if (!(positioner = wayland_surface_create_positioner(surface, parent))) return;
+    xdg_popup_reposition(surface->xdg_popup, positioner, 0);
+    xdg_positioner_destroy(positioner);
+}
+
+/**********************************************************************
+ *          wayland_surface_make_popup
+ *
+ * Gives the popup role to a plain wayland surface. Unlike subsurfaces, popups
+ * aren't clipped to the parent. The parent must be mapped.
+ */
+void wayland_surface_make_popup(struct wayland_surface *surface,
+                                struct wayland_surface *parent)
+{
+    struct xdg_positioner *positioner;
+
+    assert(!surface->role || surface->role == WAYLAND_SURFACE_ROLE_POPUP);
+    if (surface->xdg_popup && surface->toplevel_hwnd == parent->hwnd) return;
+
+    wayland_surface_clear_role(surface);
+    surface->role = WAYLAND_SURFACE_ROLE_POPUP;
+
+    TRACE("surface=%p parent=%p\n", surface, parent);
+
+    surface->xdg_surface =
+        xdg_wm_base_get_xdg_surface(process_wayland.xdg_wm_base, surface->wl_surface);
+    if (!surface->xdg_surface) goto err;
+    xdg_surface_add_listener(surface->xdg_surface, &xdg_surface_listener, surface->hwnd);
+
+    wayland_surface_init_fractional_scale(surface, parent->window.scale);
+
+    wayland_surface_get_popup_rect(surface, parent, &surface->popup_rect);
+    if (!(positioner = wayland_surface_create_positioner(surface, parent))) goto err;
+    surface->xdg_popup = xdg_surface_get_popup(surface->xdg_surface, parent->xdg_surface, positioner);
+    xdg_positioner_destroy(positioner);
+    if (!surface->xdg_popup) goto err;
+    xdg_popup_add_listener(surface->xdg_popup, &xdg_popup_listener, surface->hwnd);
+
+    surface->toplevel_hwnd = parent->hwnd;
+
+    wl_surface_commit(surface->wl_surface);
+    wl_display_flush(process_wayland.wl_display);
+
+    return;
+
+err:
+    wayland_surface_clear_role(surface);
+    ERR("Failed to assign popup role to wayland surface\n");
+}
+
+/**********************************************************************
+ *          wayland_surface_close_popup
+ *
+ * Removes the popup of a window that is still visible for win32. Remembers what
+ * is needed to show the window again.
+ */
+void wayland_surface_close_popup(struct wayland_surface *surface)
+{
+    BOOL needs_expose = surface->needs_expose || surface->content_width;
+    HWND toplevel_hwnd = surface->toplevel_hwnd;
+
+    wayland_surface_clear_role(surface);
+    surface->needs_expose = needs_expose;
+    surface->toplevel_hwnd = toplevel_hwnd;
+}
+
+/**********************************************************************
  *          wayland_surface_clear_role
  *
  * Clears the role related Wayland objects of a Wayland surface, making it a
@@ -429,16 +725,17 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
             surface->xdg_toplevel_icon = NULL;
         }
 
+        if (surface->zxdg_toplevel_decoration_v1)
+        {
+            zxdg_toplevel_decoration_v1_destroy(surface->zxdg_toplevel_decoration_v1);
+            surface->zxdg_toplevel_decoration_v1 = NULL;
+        }
+        surface->decoration_mode = 0;
+
         if (surface->xdg_toplevel)
         {
             xdg_toplevel_destroy(surface->xdg_toplevel);
             surface->xdg_toplevel = NULL;
-        }
-
-        if (surface->xdg_surface)
-        {
-            xdg_surface_destroy(surface->xdg_surface);
-            surface->xdg_surface = NULL;
         }
         break;
 
@@ -448,9 +745,21 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
             wl_subsurface_destroy(surface->wl_subsurface);
             surface->wl_subsurface = NULL;
         }
-
-        surface->toplevel_hwnd = 0;
         break;
+
+    case WAYLAND_SURFACE_ROLE_POPUP:
+        if (surface->xdg_popup)
+        {
+            xdg_popup_destroy(surface->xdg_popup);
+            surface->xdg_popup = NULL;
+        }
+        break;
+    }
+
+    if (surface->xdg_surface)
+    {
+        xdg_surface_destroy(surface->xdg_surface);
+        surface->xdg_surface = NULL;
     }
 
     memset(&surface->pending, 0, sizeof(surface->pending));
@@ -465,6 +774,9 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
 
     surface->content_width = 0;
     surface->content_height = 0;
+    surface->needs_expose = FALSE;
+    surface->needs_contents = FALSE;
+    SetRectEmpty(&surface->geometry);
 
     wl_display_flush(process_wayland.wl_display);
 }
@@ -633,6 +945,7 @@ static void wayland_surface_reconfigure_geometry(struct wayland_surface *surface
 
     if (!IsRectEmpty(&rect))
     {
+        surface->geometry = rect;
         xdg_surface_set_window_geometry(surface->xdg_surface,
                                         rect.left, rect.top,
                                         rect.right - rect.left,
@@ -808,6 +1121,10 @@ BOOL wayland_surface_reconfigure(struct wayland_surface *surface)
     case WAYLAND_SURFACE_ROLE_SUBSURFACE:
         if (!surface->wl_subsurface) break; /* surface role has been cleared */
         wayland_surface_reconfigure_subsurface(surface);
+        break;
+    case WAYLAND_SURFACE_ROLE_POPUP:
+        if (!surface->xdg_popup || !surface->current.serial) return FALSE;
+        wayland_surface_reconfigure_geometry(surface, width, height);
         break;
     }
 
@@ -1282,6 +1599,7 @@ void wayland_surface_ensure_contents(struct wayland_surface *surface)
     }
     else
     {
+        surface->needs_contents = TRUE;
         wayland_shm_buffer_unref(dummy_shm_buffer);
     }
 

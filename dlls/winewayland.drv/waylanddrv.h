@@ -34,6 +34,7 @@
 #include "relative-pointer-unstable-v1-client-protocol.h"
 #include "text-input-unstable-v3-client-protocol.h"
 #include "viewporter-client-protocol.h"
+#include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-output-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 #include "wlr-data-control-unstable-v1-client-protocol.h"
@@ -69,6 +70,7 @@ enum wayland_window_message
     WM_WAYLAND_CONFIGURE,
     WM_WAYLAND_SET_FOREGROUND,
     WM_WAYLAND_UPDATE_XDG_PARENTS,
+    WM_WAYLAND_UPDATE_DECORATIONS,
 };
 
 enum wayland_surface_config_state
@@ -84,6 +86,7 @@ enum wayland_surface_role
     WAYLAND_SURFACE_ROLE_NONE,
     WAYLAND_SURFACE_ROLE_TOPLEVEL,
     WAYLAND_SURFACE_ROLE_SUBSURFACE,
+    WAYLAND_SURFACE_ROLE_POPUP,
 };
 
 struct wayland_keyboard
@@ -115,6 +118,8 @@ struct wayland_pointer
     BOOL pending_warp;
     uint32_t enter_serial;
     uint32_t button_serial;
+    /* bit mask of the buttons that are down, only used by the event thread */
+    uint32_t pressed_buttons;
     struct wayland_cursor cursor;
     double accum_x;
     double accum_y;
@@ -168,6 +173,7 @@ struct wayland
     struct wl_event_queue *wl_event_queue;
     struct wl_registry *wl_registry;
     struct zxdg_output_manager_v1 *zxdg_output_manager_v1;
+    struct zxdg_decoration_manager_v1 *zxdg_decoration_manager_v1;
     struct wl_compositor *wl_compositor;
     struct xdg_wm_base *xdg_wm_base;
     struct wl_shm *wl_shm;
@@ -239,6 +245,8 @@ struct wayland_window_config
     BOOL visible;
     BOOL managed;
     BOOL minimized;
+    /* The compositor is asked to draw the window frame. */
+    BOOL decorated;
 };
 
 struct wayland_client_surface
@@ -274,20 +282,36 @@ struct wayland_surface
     struct wayland_shm_buffer *big_icon_buffer;
 
     enum wayland_surface_role role;
+    /* toplevels and popups */
+    struct xdg_surface *xdg_surface;
+    /* parent of subsurfaces and popups */
+    HWND toplevel_hwnd;
     union
     {
         struct
         {
-            struct xdg_surface *xdg_surface;
             struct xdg_toplevel *xdg_toplevel;
             struct xdg_toplevel_icon_v1 *xdg_toplevel_icon;
+            struct zxdg_toplevel_decoration_v1 *zxdg_toplevel_decoration_v1;
+            uint32_t decoration_mode;
         };
         struct
         {
             struct wl_subsurface *wl_subsurface;
-            HWND toplevel_hwnd;
+        };
+        struct
+        {
+            struct xdg_popup *xdg_popup;
+            /* last requested position and size, relative to the parent geometry */
+            RECT popup_rect;
         };
     };
+    /* the window contents have to be sent again once the surface can show them */
+    BOOL needs_expose;
+    /* the client surface needs contents below it once the surface is configured */
+    BOOL needs_contents;
+    /* window geometry in surface coordinates, for toplevels and popups */
+    RECT geometry;
 
     struct wayland_surface_config pending, requested, processing, current;
     BOOL resizing;
@@ -319,7 +343,13 @@ void wayland_surface_destroy(struct wayland_surface *surface);
 void wayland_surface_make_toplevel(struct wayland_surface *surface);
 void wayland_surface_make_subsurface(struct wayland_surface *surface,
                                      struct wayland_surface *parent);
+void wayland_surface_make_popup(struct wayland_surface *surface,
+                                struct wayland_surface *parent);
+void wayland_surface_update_popup_position(struct wayland_surface *surface,
+                                           struct wayland_surface *parent);
+void wayland_surface_close_popup(struct wayland_surface *surface);
 void wayland_surface_clear_role(struct wayland_surface *surface);
+void wayland_surface_update_decoration(struct wayland_surface *surface);
 void wayland_surface_attach_shm(struct wayland_surface *surface,
                                 struct wayland_shm_buffer *shm_buffer,
                                 HRGN surface_damage_region);
@@ -343,6 +373,11 @@ void wayland_surface_set_icon_buffer(struct wayland_surface *surface, UINT type,
 static inline BOOL wayland_surface_is_toplevel(struct wayland_surface *surface)
 {
     return surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL && surface->xdg_toplevel;
+}
+
+static inline BOOL wayland_surface_is_popup(struct wayland_surface *surface)
+{
+    return surface->role == WAYLAND_SURFACE_ROLE_POPUP && surface->xdg_popup;
 }
 
 /**********************************************************************
@@ -377,12 +412,20 @@ struct wayland_win_data
     BOOL is_fullscreen;
     BOOL managed;
     BOOL layered_attribs_set;
+    /* whether the window contents come from UpdateLayeredWindow */
+    BOOL update_layered;
+    /* the compositor refused to draw the frame of this window */
+    BOOL client_decorations;
+    /* the compositor closed the popup of this window, use a subsurface until the toplevel
+     * has the focus again */
+    BOOL popup_refused;
     /* window whose toplevel the compositor has as the parent of this one's */
     HWND xdg_parent;
 };
 
 struct wayland_win_data *wayland_win_data_get(HWND hwnd);
 struct wayland_win_data *wayland_win_data_get_nolock(HWND hwnd);
+void wayland_win_data_clear_popups(struct wayland_win_data *data);
 void wayland_win_data_release(struct wayland_win_data *data);
 
 struct wayland_client_surface *get_client_surface(HWND hwnd);
@@ -458,6 +501,7 @@ void WAYLAND_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style);
 void WAYLAND_SetWindowText(HWND hwnd, LPCWSTR text);
 LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT *pos);
 UINT WAYLAND_UpdateDisplayDevices(const struct gdi_device_manager *device_manager, void *param);
+BOOL WAYLAND_GetWindowStyleMasks(HWND hwnd, UINT style, UINT ex_style, UINT *style_mask, UINT *ex_style_mask);
 LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                               const struct window_rects *new_rects, struct window_surface *surface);

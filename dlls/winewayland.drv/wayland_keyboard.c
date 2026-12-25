@@ -785,17 +785,16 @@ static void keyboard_handle_leave(void *data, struct wl_keyboard *wl_keyboard,
 
     InterlockedExchange(&process_wayland.input_serial, serial);
 
-    if (!wl_surface) return;
-
     /* The wl_surface user data remains valid and immutable for the whole
-     * lifetime of the object, so it's safe to access without locking. */
-    hwnd = wl_surface_get_user_data(wl_surface);
-    TRACE("serial=%u hwnd=%p\n", serial, hwnd);
-
+     * lifetime of the object, so it's safe to access without locking.
+     * wl_surface is NULL if we have destroyed it already. */
     pthread_mutex_lock(&keyboard->mutex);
+    hwnd = wl_surface ? wl_surface_get_user_data(wl_surface) : keyboard->focused_hwnd;
     if (keyboard->focused_hwnd == hwnd)
         keyboard->focused_hwnd = NULL;
     pthread_mutex_unlock(&keyboard->mutex);
+
+    TRACE("serial=%u hwnd=%p\n", serial, hwnd);
 
     /* The spec for the leave event tells us to treat all keys as released,
      * and for any key repetition to stop. */

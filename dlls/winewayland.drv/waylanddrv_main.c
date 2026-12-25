@@ -50,6 +50,7 @@ static const struct user_driver_funcs waylanddrv_funcs =
     .pSetWindowText = WAYLAND_SetWindowText,
     .pSysCommand = WAYLAND_SysCommand,
     .pUpdateDisplayDevices = WAYLAND_UpdateDisplayDevices,
+    .pGetWindowStyleMasks = WAYLAND_GetWindowStyleMasks,
     .pWindowMessage = WAYLAND_WindowMessage,
     .pWindowPosChanged = WAYLAND_WindowPosChanged,
     .pWindowPosChanging = WAYLAND_WindowPosChanging,

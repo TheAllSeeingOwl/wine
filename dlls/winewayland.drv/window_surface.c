@@ -378,7 +378,17 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface, 
     BOOL flushed = FALSE;
     HRGN surface_damage_region = NULL;
     HRGN copy_from_window_region;
+    struct wayland_win_data *data;
     uint32_t buffer_format;
+
+    /* A window drawn by UpdateLayeredWindow gets a regular surface when it is resized, which
+     * must not be shown. Keep the previous contents until the next UpdateLayeredWindow. */
+    if (!wws->layered && (data = wayland_win_data_get(window_surface->hwnd)))
+    {
+        BOOL skip = data->update_layered;
+        wayland_win_data_release(data);
+        if (skip) return FALSE;
+    }
 
     surface_damage_region = NtGdiCreateRectRgn(rect->left + dirty->left, rect->top + dirty->top,
                                                rect->left + dirty->right, rect->top + dirty->bottom);
@@ -523,7 +533,7 @@ BOOL WAYLAND_CreateWindowSurface(HWND hwnd, BOOL layered, const RECT *surface_re
     if (!(data = wayland_win_data_get(hwnd))) return TRUE; /* use default surface */
     if (previous) window_surface_release(previous);
 
-    if (layered) data->layered_attribs_set = TRUE;
+    if (layered) data->layered_attribs_set = data->update_layered = TRUE;
     *surface = wayland_window_surface_create(data->hwnd, surface_rect, layered);
 
     wayland_win_data_release(data);

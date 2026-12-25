@@ -147,11 +147,16 @@ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
     screen.x += window_rect->left;
     screen.y += window_rect->top;
     /* Sometimes, due to rounding, we may end up with pointer coordinates
-     * slightly outside the target window, so bring them within bounds. */
-    if (screen.x >= window_rect->right) screen.x = window_rect->right - 1;
-    else if (screen.x < window_rect->left) screen.x = window_rect->left;
-    if (screen.y >= window_rect->bottom) screen.y = window_rect->bottom - 1;
-    else if (screen.y < window_rect->top) screen.y = window_rect->top;
+     * slightly outside the target window, so bring them within bounds. While a
+     * button is held the pointer can really be outside, e.g., when dragging a
+     * slider, or from a menu bar to an item of the menu. */
+    if (!process_wayland.pointer.pressed_buttons)
+    {
+        if (screen.x >= window_rect->right) screen.x = window_rect->right - 1;
+        else if (screen.x < window_rect->left) screen.x = window_rect->left;
+        if (screen.y >= window_rect->bottom) screen.y = window_rect->bottom - 1;
+        else if (screen.y < window_rect->top) screen.y = window_rect->top;
+    }
 
     wayland_win_data_release(data);
 
@@ -180,6 +185,52 @@ static void pointer_handle_motion(void *data, struct wl_pointer *wl_pointer,
 
 static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor);
 
+static void send_pointer_button(HWND hwnd, uint32_t button, uint32_t state)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+    INPUT input = {.type = INPUT_MOUSE};
+
+    switch (button)
+    {
+    case BTN_LEFT: input.mi.dwFlags = MOUSEEVENTF_LEFTDOWN; break;
+    case BTN_RIGHT: input.mi.dwFlags = MOUSEEVENTF_RIGHTDOWN; break;
+    case BTN_MIDDLE: input.mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN; break;
+    case BTN_SIDE:
+    case BTN_BACK:
+        input.mi.dwFlags = MOUSEEVENTF_XDOWN;
+        input.mi.mouseData = XBUTTON1;
+        break;
+    case BTN_EXTRA:
+    case BTN_FORWARD:
+        input.mi.dwFlags = MOUSEEVENTF_XDOWN;
+        input.mi.mouseData = XBUTTON2;
+        break;
+    default: break;
+    }
+
+    if (button >= BTN_MOUSE && button < BTN_MOUSE + 32)
+    {
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED) pointer->pressed_buttons |= 1u << (button - BTN_MOUSE);
+        else pointer->pressed_buttons &= ~(1u << (button - BTN_MOUSE));
+    }
+
+    if (state == WL_POINTER_BUTTON_STATE_RELEASED) input.mi.dwFlags <<= 1;
+
+    TRACE("hwnd=%p button=%#x state=%u\n", hwnd, button, state);
+
+    NtUserSendHardwareInput(hwnd, 0, &input, 0);
+}
+
+/* We don't get the release of a button when the window it was pressed on goes away,
+ * or when the compositor takes over the pointer, e.g., to move a window. */
+static void release_pressed_buttons(HWND hwnd)
+{
+    uint32_t i, pressed = process_wayland.pointer.pressed_buttons;
+
+    for (i = 0; pressed; i++, pressed >>= 1)
+        if (pressed & 1) send_pointer_button(hwnd, BTN_MOUSE + i, WL_POINTER_BUTTON_STATE_RELEASED);
+}
+
 static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
                                  uint32_t serial, struct wl_surface *wl_surface,
                                  wl_fixed_t sx, wl_fixed_t sy)
@@ -201,6 +252,8 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
     pointer->enter_serial = serial;
     pthread_mutex_unlock(&pointer->mutex);
 
+    release_pressed_buttons(hwnd);
+
     /* The cursor is undefined at every enter, so we set it again with
      * the latest information we have. */
     wayland_set_cursor(hwnd, NULL, FALSE);
@@ -216,16 +269,20 @@ static void pointer_handle_leave(void *data, struct wl_pointer *wl_pointer,
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
 
+    HWND hwnd;
+
     InterlockedExchange(&process_wayland.input_serial, serial);
 
-    if (!wl_surface) return;
-
-    TRACE("hwnd=%p\n", wl_surface_get_user_data(wl_surface));
-
+    /* wl_surface is NULL if we have destroyed it already. */
     pthread_mutex_lock(&pointer->mutex);
+    hwnd = pointer->focused_hwnd;
     pointer->focused_hwnd = NULL;
     pointer->enter_serial = 0;
     pthread_mutex_unlock(&pointer->mutex);
+
+    TRACE("hwnd=%p\n", hwnd);
+
+    release_pressed_buttons(hwnd);
 }
 
 static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
@@ -233,43 +290,18 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
                                   uint32_t state)
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
-    INPUT input = {0};
     HWND hwnd;
 
     InterlockedExchange(&process_wayland.input_serial, serial);
 
     if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
 
-    input.type = INPUT_MOUSE;
-
-    switch (button)
-    {
-    case BTN_LEFT: input.mi.dwFlags = MOUSEEVENTF_LEFTDOWN; break;
-    case BTN_RIGHT: input.mi.dwFlags = MOUSEEVENTF_RIGHTDOWN; break;
-    case BTN_MIDDLE: input.mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN; break;
-    case BTN_SIDE:
-    case BTN_BACK:
-        input.mi.dwFlags = MOUSEEVENTF_XDOWN;
-        input.mi.mouseData = XBUTTON1;
-        break;
-    case BTN_EXTRA:
-    case BTN_FORWARD:
-        input.mi.dwFlags = MOUSEEVENTF_XDOWN;
-        input.mi.mouseData = XBUTTON2;
-        break;
-    default: break;
-    }
-
-    if (state == WL_POINTER_BUTTON_STATE_RELEASED) input.mi.dwFlags <<= 1;
-
     pthread_mutex_lock(&pointer->mutex);
     pointer->button_serial = state == WL_POINTER_BUTTON_STATE_PRESSED ?
                              serial : 0;
     pthread_mutex_unlock(&pointer->mutex);
 
-    TRACE("hwnd=%p button=%#x state=%u\n", hwnd, button, state);
-
-    NtUserSendHardwareInput(hwnd, 0, &input, 0);
+    send_pointer_button(hwnd, button, state);
 }
 
 static void pointer_handle_axis(void *data, struct wl_pointer *wl_pointer,
