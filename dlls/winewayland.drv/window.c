@@ -698,6 +698,20 @@ static BOOL has_surface_role(HWND hwnd)
     return ret;
 }
 
+/* Whether a window is shown as part of a toplevel. */
+static BOOL is_shown_popup(HWND hwnd)
+{
+    struct wayland_win_data *data;
+    struct wayland_surface *surface;
+    BOOL ret;
+
+    if (!(data = wayland_win_data_get(hwnd))) return FALSE;
+    ret = !data->managed && (surface = data->wayland_surface) && surface->window.visible &&
+          (surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE || surface->role == WAYLAND_SURFACE_ROLE_POPUP);
+    wayland_win_data_release(data);
+    return ret;
+}
+
 /***********************************************************************
  *		is_window_managed
  *
@@ -710,9 +724,12 @@ static BOOL is_window_managed(HWND hwnd, UINT swp_flags, BOOL fullscreen)
     /* child windows are not managed */
     style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
     if ((style & (WS_CHILD|WS_POPUP)) == WS_CHILD) return FALSE;
-    /* activated windows are managed */
-    if (!(swp_flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW))) return TRUE;
-    if (hwnd == get_active_window()) return TRUE;
+    /* activated windows are managed, but a menu doesn't become a separate
+     * window because it is activated when an item is clicked (JUCE) */
+    if (!(swp_flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW)) || hwnd == get_active_window())
+    {
+        if (!is_shown_popup(hwnd)) return TRUE;
+    }
     /* windows with caption are managed */
     if ((style & WS_CAPTION) == WS_CAPTION) return TRUE;
     /* windows with thick frame are managed */
