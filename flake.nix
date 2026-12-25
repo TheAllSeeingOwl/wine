@@ -1,5 +1,5 @@
 {
-  description = "Prebuilt giang17/wine release (d2d1-dcomp-11.0), run in an FHS env";
+  description = "Prebuilt giang17/wine release (d2d1-dcomp-11.0) with a patched Wayland driver, run in an FHS env";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -9,24 +9,76 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
 
-      version = "11.0-1428-g72a2955fc3";
+      version = "11.0-1595-gfeb8e00d20";
       tarName = "wine-d2d1-dcomp-${version}";
 
-      # The release tarball, unmodified.
+      # The Wayland driver, built from this tree: unlike the release's it leaves title bars
+      # and window frames to the compositor (xdg-decoration). `version` has to be a release
+      # of the same source, as the driver is loaded into that release's win32u.
+      waylandDriver = pkgs.stdenv.mkDerivation {
+        pname = "wine-d2d1-dcomp-winewayland";
+        inherit version;
+        src = self;
+        nativeBuildInputs = with pkgs; [
+          bison
+          flex
+          perl
+          pkg-config
+          wayland-scanner
+          pkgsCross.mingw-msvcrt-x86_64.buildPackages.gcc # configure insists on a PE compiler
+        ];
+        buildInputs = with pkgs; [
+          freetype
+          libGL
+          libxkbcommon
+          vulkan-loader
+          wayland
+        ];
+        configureFlags = [
+          "--enable-archs=x86_64"
+          "--disable-tests"
+          "--without-x"
+        ];
+        enableParallelBuilding = true;
+        buildFlags = [ "dlls/winewayland.drv/winewayland.so" ];
+        installPhase = ''
+          install -Dm755 -t $out dlls/winewayland.drv/winewayland.so
+        '';
+      };
+
+      # The release tarball, unmodified except for rundll32's PE header and the Wayland
+      # driver (see installPhase).
       unwrapped = pkgs.stdenvNoCC.mkDerivation {
         pname = "wine-d2d1-dcomp-unwrapped";
         inherit version;
         src = pkgs.fetchurl {
           url = "https://github.com/giang17/wine/releases/download/build-${version}/${tarName}-x86_64.tar.xz";
-          # Same digest as the release's .sha256 file (d0804247...bdac).
-          hash = "sha256-0IBCR5ukRuz4EwnVwiaLY7ZsdkvzncAHQ/hq4RADvaw=";
+          # Same digest as the release's .sha256 file (c2a8f0fd...a959).
+          hash = "sha256-wqjw/YKJb0q4Ue66bQFXvaXjdpuO+eWOI5sWm5oBqVk=";
         };
+        nativeBuildInputs = [ pkgs.perl ];
         dontConfigure = true;
         dontBuild = true;
         dontFixup = true;
         installPhase = ''
           mkdir -p $out
           cp -a . $out
+
+          # GetVersionEx() reports 6.2 to programs that don't declare Windows 10 support.
+          # .NET MSI custom actions run in rundll32, so installers that check for Windows
+          # 10 there abort (PACE License Support 6). Declare it through the PE header's
+          # OS version (4.0 -> 10.0), which kernelbase's init_current_version() honours.
+          for arch in x86_64 i386; do
+            f=$out/lib/wine/$arch-windows/rundll32.exe
+            chmod u+w "$f"
+            perl -0777 -pi -e '
+              $o = unpack("V", substr($_, 0x3c, 4)) + 0x40;
+              substr($_, $o, 4) eq pack("v2", 4, 0) or die "unexpected OS version in $ARGV\n";
+              substr($_, $o, 4) = pack("v2", 10, 0);
+            ' "$f"
+          done
+
+          install -m755 ${waylandDriver}/winewayland.so $out/lib/wine/x86_64-unix/winewayland.so
         '';
       };
 
@@ -85,7 +137,7 @@
       wine =
         pkgs.runCommand "wine-d2d1-dcomp-${version}"
           {
-            passthru = { inherit unwrapped fhs; };
+            passthru = { inherit unwrapped fhs waylandDriver; };
             meta.mainProgram = "wine";
           }
           ''
