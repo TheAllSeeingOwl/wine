@@ -2,35 +2,14 @@
 
 All notable changes of this fork compared to
 [giang17/wine](https://github.com/giang17/wine) will be documented in this file.
-What giang17/wine changes compared to Wine is described in
+Changes that come from giang17/wine are not listed. They are described in
 [PATCHES.md](PATCHES.md).
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
-This fork has no version numbers of its own. The versions below are the
-giang17/wine release that the Nix flake installs.
+A version such as 11.0-1610.1 is the giang17/wine release that the Nix flake
+installs, 11.0-1610, and the number of our own version on top of it.
 
-## [11.0-1610] - 2026-12-26
-
-### Added
-
-- WineASIO 1.6.6, which giang17/wine's release builds include now. It connects
-  Windows programs that support ASIO to JACK or PipeWire. Register it once per
-  prefix with `wineasio-register --prefix <prefix>`. The flake doesn't provide
-  `libjack.so.0`. On NixOS, `services.pipewire.jack.enable` makes it available.
-
-### Changed
-
-- The flake installs giang17/wine release 11.0-1610 instead of 11.0-1595. Some
-  of the changes that come with it, described in [PATCHES.md](PATCHES.md):
-  - Visual C++ installers no longer replace newer DLLs with older ones.
-  - The PowerShell script that the installer of **Softube Central** uses to
-    control its service runs.
-  - **Avid Cloud Client Services** installs in seconds instead of minutes.
-  - The remaining border of windows with their own title bar is dark when the
-    program asks for it.
-- Merged giang17/wine's `d2d1-dcomp-11.0` branch up to `750ced98`. That is 3
-  commits newer than the release. One of them fixes a crash when a graphics
-  tablet is unplugged under X11, and it is not part of what the flake installs.
+## [11.0-1610.1] - 2026-12-26
 
 ### Fixed
 
@@ -38,7 +17,7 @@ giang17/wine release that the Nix flake installs.
   older, such as **Rhodes V8 Pro** and **Superior Drummer 3**, opened as
   separate windows in the middle of the screen. They now open where they belong.
 
-## [11.0-1595] - 2026-12-26
+## [11.0-1595.1] - 2026-12-26
 
 The changes to the Wayland driver only matter for programs that run without
 Xwayland, for example with `env -u DISPLAY wine program.exe`. Plugins in
@@ -59,12 +38,8 @@ and sway on an AMD GPU. KWin, Mutter and NVIDIA GPUs were not tested.
 
 ### Changed
 
-- The flake installs giang17/wine release 11.0-1595 instead of 11.0-1428, and
-  builds the Wayland driver from this repository. Everything else comes from the
-  release.
-- Merged giang17/wine's `d2d1-dcomp-11.0` branch up to `b1402bad`. That is 11
-  commits newer than the release, and those are not part of what the flake
-  installs.
+- The flake builds the Wayland driver from this repository. Everything else
+  comes from the giang17/wine release.
 - Wayland: menus, tooltips and similar windows are popups (`xdg_popup`) instead
   of subsurfaces. Compositors such as mango cut subsurfaces off at the edge of
   the window. When the compositor closes a popup that the program still shows,
@@ -106,7 +81,7 @@ and sway on an AMD GPU. KWin, Mutter and NVIDIA GPUs were not tested.
   which took about 290 MB. This was introduced on 2026-12-25.
 - Follow the rename of `unixODBC` to `unixodbc` in nixpkgs.
 
-## [11.0-1428] - 2026-12-15
+## [11.0-1428.1] - 2026-12-15
 
 ### Added
 

@@ -9,11 +9,14 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
 
-      version = "11.0-1610-gab789f48aa";
-      tarName = "wine-d2d1-dcomp-${version}";
+      # The giang17/wine release that is installed, and our own version: the number of that
+      # release and a counter for our changes, which starts at 1 again with every release.
+      release = "11.0-1610-gab789f48aa";
+      version = "11.0-1610.1";
+      tarName = "wine-d2d1-dcomp-${release}";
 
       # The Wayland driver, built from this tree: unlike the release's it leaves title bars
-      # and window frames to the compositor (xdg-decoration). `version` has to be a release
+      # and window frames to the compositor (xdg-decoration). `release` has to be a release
       # of the same source, as the driver is loaded into that release's win32u.
       waylandDriver = pkgs.stdenv.mkDerivation {
         pname = "wine-d2d1-dcomp-winewayland";
@@ -52,9 +55,9 @@
       # driver (see installPhase).
       unwrapped = pkgs.stdenvNoCC.mkDerivation {
         pname = "wine-d2d1-dcomp-unwrapped";
-        inherit version;
+        version = release;
         src = pkgs.fetchurl {
-          url = "https://github.com/giang17/wine/releases/download/build-${version}/${tarName}-x86_64.tar.xz";
+          url = "https://github.com/giang17/wine/releases/download/build-${release}/${tarName}-x86_64.tar.xz";
           # Same digest as the release's .sha256 file (c707dc4b...327a).
           hash = "sha256-xwfcS4TfvGmBTvY2O87JtzPgHi0Pub2hdrx16ZN7Mno=";
         };
