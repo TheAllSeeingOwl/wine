@@ -863,8 +863,10 @@ static BOOL is_window_managed(HWND hwnd, UINT swp_flags, BOOL fullscreen)
     if (style & WS_THICKFRAME) return TRUE;
     if (style & WS_POPUP)
     {
-        /* popup with sysmenu == caption are managed */
-        if (style & WS_SYSMENU) return TRUE;
+        /* popup with sysmenu == caption are managed, except tool windows shown without activation:
+         * JUCE up to 8.0.1 gives every window without a title bar WS_SYSMENU, also its menus,
+         * tooltips and drop shadows. Those need the position that only popups and subsurfaces have. */
+        if ((style & WS_SYSMENU) && !(NtUserGetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
         /* full-screen popup windows are managed */
         if (fullscreen) return TRUE;
     }
