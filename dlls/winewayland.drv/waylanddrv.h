@@ -233,6 +233,8 @@ struct wayland_surface_config
     enum wayland_surface_config_state state;
     uint32_t serial;
     BOOL processed;
+    /* the compositor may only confirm a size that the window had */
+    BOOL confirms;
 };
 
 struct wayland_window_config
@@ -245,6 +247,7 @@ struct wayland_window_config
     BOOL visible;
     BOOL managed;
     BOOL minimized;
+    BOOL resizeable;
     /* The compositor is asked to draw the window frame. */
     BOOL decorated;
 };
@@ -320,6 +323,14 @@ struct wayland_surface
     BOOL needs_contents;
     /* window geometry in surface coordinates, for toplevels and popups */
     RECT geometry;
+    /* The geometry sizes of a toplevel that the compositor may not know yet, the latest is the
+     * last one. The callback is pending until the compositor got the latest. */
+    SIZE sent_sizes[8];
+    unsigned int sent_count;
+    BOOL size_changed; /* the latest size isn't committed yet */
+    struct wl_callback *size_callback;
+    /* the window size that the compositor asked for, another one is the choice of the application */
+    SIZE configured_size;
 
     struct wayland_surface_config pending, requested, processing, current;
     BOOL resizing;
@@ -362,6 +373,7 @@ void wayland_surface_attach_shm(struct wayland_surface *surface,
                                 struct wayland_shm_buffer *shm_buffer,
                                 HRGN surface_damage_region);
 BOOL wayland_surface_reconfigure(struct wayland_surface *surface);
+void wayland_surface_commit_contents(struct wayland_surface *surface);
 BOOL wayland_surface_config_is_compatible(struct wayland_surface_config *conf,
                                           int width, int height,
                                           enum wayland_surface_config_state state);
@@ -418,6 +430,7 @@ struct wayland_win_data
     /* window rects, relative to parent client area */
     struct window_rects rects;
     BOOL is_fullscreen;
+    BOOL resizeable;
     BOOL managed;
     BOOL layered_attribs_set;
     /* whether the window contents come from UpdateLayeredWindow */

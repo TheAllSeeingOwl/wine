@@ -213,6 +213,7 @@ static void wayland_win_data_get_config(struct wayland_win_data *data,
         window_state |= WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
     }
 
+    conf->resizeable = data->resizeable;
     conf->state = window_state;
     conf->visible = (style & WS_VISIBLE) == WS_VISIBLE;
     conf->managed = data->managed;
@@ -985,6 +986,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
 
     data->rects = *new_rects;
     data->is_fullscreen = fullscreen;
+    data->resizeable = !!(swp_flags & WINE_SWP_RESIZABLE);
     data->managed = managed;
 
     if (!surface)
@@ -1071,7 +1073,7 @@ static void wayland_configure_window(HWND hwnd)
     BOOL needs_enter_size_move = FALSE;
     BOOL needs_exit_size_move = FALSE;
     BOOL restoring_from_minimize = FALSE;
-    BOOL map_again;
+    BOOL map_again, rescale, keep_size;
     struct wayland_surface_config *conf;
     struct wayland_win_data *data;
     double scale;
@@ -1103,6 +1105,7 @@ static void wayland_configure_window(HWND hwnd)
     state = conf->state;
     width = surface->rescale_width;
     height = surface->rescale_height;
+    rescale = width && height;
     map_again = surface->scale_guess_wrong && state == WAYLAND_SURFACE_CONFIG_STATE_TILED &&
                 conf->width == width && conf->height == height;
 
@@ -1194,6 +1197,16 @@ static void wayland_configure_window(HWND hwnd)
         flags |= SWP_FRAMECHANGED;
     }
 
+    /* The compositor just confirms a size of the window that the application changed since then,
+     * which the compositor didn't know yet. It has to follow if the window can't be resized. */
+    keep_size = width && height && surface->processing.confirms && !surface->window.resizeable &&
+                !rescale && !scale &&
+                (surface->window.rect.right - surface->window.rect.left != surface->configured_size.cx ||
+                 surface->window.rect.bottom - surface->window.rect.top != surface->configured_size.cy) &&
+                !((state | surface->current.state) & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED |
+                                                      WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN |
+                                                      WAYLAND_SURFACE_CONFIG_STATE_RESIZING));
+
     wayland_surface_coords_from_window(surface,
                                        surface->window.rect.right -
                                            surface->window.rect.left,
@@ -1216,7 +1229,7 @@ static void wayland_configure_window(HWND hwnd)
     }
 
     /* Don't let rounding change the size if the compositor just confirms it. */
-    if (width == window_surf_width && height == window_surf_height)
+    if (keep_size || (width == window_surf_width && height == window_surf_height))
     {
         window_width = surface->window.rect.right - surface->window.rect.left;
         window_height = surface->window.rect.bottom - surface->window.rect.top;
@@ -1225,6 +1238,11 @@ static void wayland_configure_window(HWND hwnd)
     {
         wayland_surface_coords_to_window(surface, width, height,
                                          &window_width, &window_height);
+    }
+    if (width && height && !keep_size)
+    {
+        surface->configured_size.cx = window_width;
+        surface->configured_size.cy = window_height;
     }
 
     /* Detect a restore from an application-initiated minimize: the last
@@ -1508,7 +1526,7 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
         if (wayland_surface_reconfigure(wayland_surface))
         {
             wayland_surface_attach_shm(wayland_surface, shm_buffer, damage_region);
-            wl_surface_commit(wayland_surface->wl_surface);
+            wayland_surface_commit_contents(wayland_surface);
             committed = TRUE;
         }
         else
@@ -1564,7 +1582,7 @@ void ensure_window_surface_contents(HWND hwnd)
             wayland_surface->processing.processed &&
             wayland_surface_reconfigure(wayland_surface))
         {
-            wl_surface_commit(wayland_surface->wl_surface);
+            wayland_surface_commit_contents(wayland_surface);
         }
     }
 

@@ -34,6 +34,58 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
 
+static BOOL wayland_surface_has_sent_size(struct wayland_surface *surface, int width, int height)
+{
+    unsigned int i;
+
+    for (i = 0; i < surface->sent_count; i++)
+        if (surface->sent_sizes[i].cx == width && surface->sent_sizes[i].cy == height) return TRUE;
+    return FALSE;
+}
+
+static void size_callback_handle_done(void *private, struct wl_callback *callback, uint32_t time)
+{
+    struct wayland_surface *surface;
+    struct wayland_win_data *data;
+    HWND hwnd = private;
+
+    if (!(data = wayland_win_data_get(hwnd))) return;
+
+    /* What the compositor sends from now on takes the latest size into account. */
+    if ((surface = data->wayland_surface) && surface->size_callback == callback)
+    {
+        TRACE("hwnd=%p\n", hwnd);
+        surface->sent_sizes[0] = surface->sent_sizes[surface->sent_count - 1];
+        surface->sent_count = 1;
+        surface->size_callback = NULL;
+        wl_callback_destroy(callback);
+    }
+
+    wayland_win_data_release(data);
+}
+
+static const struct wl_callback_listener size_callback_listener =
+{
+    size_callback_handle_done
+};
+
+/**********************************************************************
+ *          wayland_surface_commit_contents
+ *
+ * Commits a surface after it was reconfigured, and finds out when the compositor
+ * knows its size.
+ */
+void wayland_surface_commit_contents(struct wayland_surface *surface)
+{
+    wl_surface_commit(surface->wl_surface);
+    if (!surface->size_changed) return;
+
+    surface->size_changed = FALSE;
+    if (surface->size_callback) wl_callback_destroy(surface->size_callback);
+    if ((surface->size_callback = wl_display_sync(process_wayland.wl_display)))
+        wl_callback_add_listener(surface->size_callback, &size_callback_listener, surface->hwnd);
+}
+
 static void xdg_surface_handle_configure(void *private, struct xdg_surface *xdg_surface,
                                          uint32_t serial)
 {
@@ -57,6 +109,7 @@ static void xdg_surface_handle_configure(void *private, struct xdg_surface *xdg_
         should_post = surface->requested.serial == 0;
         initial_configure = surface->current.serial == 0;
         surface->pending.serial = serial;
+        surface->pending.confirms = wayland_surface_has_sent_size(surface, surface->pending.width, surface->pending.height);
         surface->requested = surface->pending;
         memset(&surface->pending, 0, sizeof(surface->pending));
     }
@@ -757,6 +810,11 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
     surface->needs_expose = FALSE;
     surface->needs_contents = FALSE;
     SetRectEmpty(&surface->geometry);
+    if (surface->size_callback) wl_callback_destroy(surface->size_callback);
+    surface->size_callback = NULL;
+    surface->size_changed = FALSE;
+    surface->sent_count = 0;
+    memset(&surface->configured_size, 0, sizeof(surface->configured_size));
 
     wl_display_flush(process_wayland.wl_display);
 }
@@ -925,11 +983,38 @@ static void wayland_surface_reconfigure_geometry(struct wayland_surface *surface
 
     if (!IsRectEmpty(&rect))
     {
+        width = rect.right - rect.left;
+        height = rect.bottom - rect.top;
+
         surface->geometry = rect;
         xdg_surface_set_window_geometry(surface->xdg_surface,
                                         rect.left, rect.top,
-                                        rect.right - rect.left,
-                                        rect.bottom - rect.top);
+                                        width, height);
+        if (!wayland_surface_is_toplevel(surface)) return;
+
+        if (!surface->sent_count || surface->sent_sizes[surface->sent_count - 1].cx != width ||
+            surface->sent_sizes[surface->sent_count - 1].cy != height)
+        {
+            if (surface->sent_count == ARRAY_SIZE(surface->sent_sizes))
+                memmove(surface->sent_sizes, surface->sent_sizes + 1, --surface->sent_count * sizeof(SIZE));
+            surface->sent_sizes[surface->sent_count].cx = width;
+            surface->sent_sizes[surface->sent_count++].cy = height;
+            surface->size_changed = TRUE;
+        }
+
+        /* The compositor would still apply the limits of a fullscreen window when it restores
+         * the old size, as the new ones are only sent together with the next contents. */
+        if (surface->window.resizeable ||
+            (surface->window.state & (WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN | WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED)))
+        {
+            xdg_toplevel_set_min_size(surface->xdg_toplevel, 0, 0);
+            xdg_toplevel_set_max_size(surface->xdg_toplevel, 0, 0);
+        }
+        else
+        {
+            xdg_toplevel_set_min_size(surface->xdg_toplevel, width, height);
+            xdg_toplevel_set_max_size(surface->xdg_toplevel, width, height);
+        }
     }
 }
 
@@ -1575,7 +1660,7 @@ void wayland_surface_ensure_contents(struct wayland_surface *surface)
     if (wayland_surface_reconfigure(surface))
     {
         wayland_surface_attach_shm(surface, dummy_shm_buffer, damage);
-        wl_surface_commit(surface->wl_surface);
+        wayland_surface_commit_contents(surface);
     }
     else
     {
