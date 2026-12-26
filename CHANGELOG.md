@@ -9,6 +9,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 A version such as 11.0-1610.1 is the giang17/wine release that the Nix flake
 installs, 11.0-1610, and the number of our own version on top of it.
 
+## [11.0-1610.2] - 2026-12-26
+
+### Changed
+
+- Wayland: windows that can't be resized tell the compositor so. Tiling
+  compositors may open them as floating windows now.
+
+### Fixed
+
+- Wayland: fixed-size windows that change their size right after they open went
+  back to an earlier size or were cut off. **Kontakt 8** lost its bottom bar
+  this way. In a test with 25 such windows, 3 had the right size before, and now
+  all 25 do. Resizable windows that do this can still be cut off in mango.
+
 ## [11.0-1610.1] - 2026-12-26
 
 ### Fixed

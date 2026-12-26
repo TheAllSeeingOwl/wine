@@ -12,7 +12,7 @@
       # The giang17/wine release that is installed, and our own version: the number of that
       # release and a counter for our changes, which starts at 1 again with every release.
       release = "11.0-1610-gab789f48aa";
-      version = "11.0-1610.1";
+      version = "11.0-1610.2";
       tarName = "wine-d2d1-dcomp-${release}";
 
       # The Wayland driver, built from this tree: unlike the release's it leaves title bars
