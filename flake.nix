@@ -44,6 +44,8 @@
         installPhase = ''
           install -Dm755 -t $out dlls/winewayland.drv/winewayland.so
         '';
+        # The debug info refers to the compiler, which would end up in the closure.
+        stripDebugList = [ "." ];
       };
 
       # The release tarball, unmodified except for rundll32's PE header and the Wayland
