@@ -3225,6 +3225,22 @@ This is the recommended branch. What it changes, by subsystem:
   Confirmed by the reporter with vatSys on Plasma 6.7.5 Wayland (Xwayland 24.1.14, a build of
   `d2d1-dcomp-11.20`) with that option at modifier keys only: push-to-talk transmits while a
   Wayland window, an X11 window or vatSys itself has the focus.
+- **winex11**: a tablet that is removed before the thread reads its button event no longer ends the
+  process. wintab opened the device of the event to query its buttons; without the device the X
+  server answers `XI_BadDevice`, and Xlib's default handler exits. The error is expected now, and
+  the device is not opened any more, since the query only sends its id. The devel branch had the
+  same with every pointer device, and a second defect, both in `update_device_mapping()`, which came
+  with Wine 11.17: it opened the device the pointer had switched to, so unplugging a mouse whose
+  event was still unread ended the process, and it closed it again, which makes the X server delete
+  the events wintab selected for that device: no pen input after the pointer had moved from the mouse
+  to the pen (WineHQ bug 59772 reports that for wine-staging and Proton). Measured on Xvfb with an
+  XTEST device that wintab takes for a stylus (`projects/xi-device-gone-796` in the workspace):
+  removed while the window's thread sleeps, 5 of 5 runs ended on both branches and none does now;
+  with an ordinary XTEST pointer the same on the devel branch, while 11.0 was not affected; five
+  clicks with the pen gave 0 packets on the devel branch and give 15, as on 11.0. With a Gaomon
+  tablet, one run each: pulling the plug after taps of the pen ended the process on both branches
+  and does not now, and 15 s of drawing after a click with the mouse gave 1 packet on the devel
+  branch and give 1735, with pressure and the side buttons of the pen (issue 796)
 - **win32u**: the menu bar of a captioned window is measured and drawn through the
   undocumented non-client theming messages, as on Windows: `WM_UAHMEASUREMENUITEM`
   (0x0094) per item with an item size of 0x16, `WM_UAHINITMENU` (0x0093) before measuring
@@ -3912,6 +3928,15 @@ This is the recommended branch. What it changes, by subsystem:
   Pro Tools Sketch). A static check of the 971 modules under `Program Files\Avid` and
   `Common Files\Avid` (`scripts/pe-import-check.py`) finds no missing export in such a table
   any more; Pro Tools reaches its dashboard and creates a session (issue 704)
+- **kernelbase**: `GetFileVersionInfo()` reads the version from the file itself again. Since Wine
+  7.17 the file was mapped as an image, and for a native DLL in the system directory that maps
+  Wine's builtin of the same name: the caller got the builtin's version, or none where it has no
+  version resource. Installers decided on it in both directions. The setup of Avid Cloud Client
+  Services 25.12 put `msvcp110`, `msvcr110` and `atl110` of Visual C++ 2012 Update 4 back to
+  11.0.50727, and the 12.0.40664 package left a native `msvcr120.dll` at 12.0.21005 while it
+  updated the DLLs next to it, because the builtin calls itself 12.0.40664. Update 4 stays in
+  place now and all files of the 2013 package are updated. Applications that load the builtin
+  did not notice; it matters where an override selects the native DLL (issue 791)
 - **kernelbase**: `GetApplicationUserModelId()` and `GetApplicationUserModelIdFromToken()` were not
   exported, so a call through `api-ms-win-appmodel-runtime-l1-1-0` ended the process as an
   unimplemented function. The UA Cloud Helper of Universal Audio's UA Connect 1.11.2 calls it after
