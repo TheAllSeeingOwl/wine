@@ -9,7 +9,7 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
 
-      version = "11.0-1595-gfeb8e00d20";
+      version = "11.0-1610-gab789f48aa";
       tarName = "wine-d2d1-dcomp-${version}";
 
       # The Wayland driver, built from this tree: unlike the release's it leaves title bars
@@ -55,8 +55,8 @@
         inherit version;
         src = pkgs.fetchurl {
           url = "https://github.com/giang17/wine/releases/download/build-${version}/${tarName}-x86_64.tar.xz";
-          # Same digest as the release's .sha256 file (c2a8f0fd...a959).
-          hash = "sha256-wqjw/YKJb0q4Ue66bQFXvaXjdpuO+eWOI5sWm5oBqVk=";
+          # Same digest as the release's .sha256 file (c707dc4b...327a).
+          hash = "sha256-xwfcS4TfvGmBTvY2O87JtzPgHi0Pub2hdrx16ZN7Mno=";
         };
         nativeBuildInputs = [ pkgs.perl ];
         dontConfigure = true;

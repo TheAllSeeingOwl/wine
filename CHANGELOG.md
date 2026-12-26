@@ -9,7 +9,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This fork has no version numbers of its own. The versions below are the
 giang17/wine release that the Nix flake installs.
 
-## [Unreleased]
+## [11.0-1610] - 2026-12-26
+
+### Added
+
+- WineASIO 1.6.6, which giang17/wine's release builds include now. It connects
+  Windows programs that support ASIO to JACK or PipeWire. Register it once per
+  prefix with `wineasio-register --prefix <prefix>`. The flake doesn't provide
+  `libjack.so.0`. On NixOS, `services.pipewire.jack.enable` makes it available.
+
+### Changed
+
+- The flake installs giang17/wine release 11.0-1610 instead of 11.0-1595. Some
+  of the changes that come with it, described in [PATCHES.md](PATCHES.md):
+  - Visual C++ installers no longer replace newer DLLs with older ones.
+  - The PowerShell script that the installer of **Softube Central** uses to
+    control its service runs.
+  - **Avid Cloud Client Services** installs in seconds instead of minutes.
+  - The remaining border of windows with their own title bar is dark when the
+    program asks for it.
+- Merged giang17/wine's `d2d1-dcomp-11.0` branch up to `750ced98`. That is 3
+  commits newer than the release. One of them fixes a crash when a graphics
+  tablet is unplugged under X11, and it is not part of what the flake installs.
 
 ### Fixed
 
