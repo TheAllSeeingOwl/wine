@@ -145,9 +145,9 @@ static void dcomp_device_remove_target(struct dcomp_device *device, struct dcomp
  * (measured: 1 commit in 265 s against 2600 composites).  The hook therefore
  * stops firing after the first frame and this timer alone paces the display,
  * which makes its period the frame rate: at 100 ms every WebView2 view ran at
- * a hard 10 Hz.  The cost of 16 ms sits in Chromium's readback, not in the
- * composite (0.0% either way), and does not scale with the number of targets:
- * +17 pp for one view (UVI Portal), +9.9 pp for two (Live 12). */
+ * a hard 10 Hz.  wined3d announces the frames of swapchain leaves since issue
+ * 830, and a tick without news ends in dcomp_target_idle(); the period still
+ * paces trees with surfaces or composition textures, and animations. */
 #define DCOMP_TREE_TIMER     ((UINT_PTR)0xDC0FFEE2)
 #define DCOMP_TREE_TIMER_MS  16
 #define DCOMP_ANIMATION_TIMER ((UINT_PTR)0xDC0FFEE3)   /* issue 364 */
@@ -285,7 +285,7 @@ struct dcomp_surface
     IDXGISurface *dxgi_surface;       /* QI from texture */
     /* D2D1 bitmap path (when rendering_device is ID2D1Device) */
     ID2D1Device *d2d1_device;                /* VSTGUI's D2D1 device — resource-compatible */
-    ID2D1DeviceContext *persistent_context;   /* reusable DC for BeginDraw/EndDraw */
+    ID2D1DeviceContext *persistent_context;   /* creates and copies the bitmaps, never handed out */
     ID2D1Bitmap1 *target_bitmap;             /* GPU render target (D2D1_BITMAP_OPTIONS_TARGET) */
     ID2D1Bitmap1 *readback_bitmap;           /* CPU-readable (CPU_READ | CANNOT_DRAW) */
     /* Shared state */
@@ -361,6 +361,8 @@ static ULONG STDMETHODCALLTYPE dcomp_surface_Release(IDCompositionSurface *iface
     if (!refcount)
     {
         /* D2D1 bitmap path cleanup */
+        if (surface->active_context)
+            ID2D1DeviceContext_Release(surface->active_context);
         if (surface->readback_bitmap)
             ID2D1Bitmap1_Release(surface->readback_bitmap);
         if (surface->target_bitmap)
@@ -561,7 +563,18 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_BeginDraw(IDCompositionSurface *i
          * and the draw is open, so the application only renders and calls
          * IDCompositionSurface::EndDraw -- it must not call BeginDraw or EndDraw
          * on the context itself. */
-        context = surface->persistent_context;
+        /* It is a new context for every draw.  An application may leave a clip,
+         * a layer or a transform behind at EndDraw: on Windows the next draw
+         * starts without them, while a Direct2D context that is used again
+         * keeps them (both measured, issue 809).  VSTGUI in Bucket-500 leaves
+         * one clip per frame, and with a reused context every later frame was
+         * cut to the first one's clip. */
+        if (FAILED(hr = ID2D1Device_CreateDeviceContext(surface->d2d1_device,
+                D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &context)))
+        {
+            WARN("Failed to create a device context, hr %#lx.\n", hr);
+            return hr;
+        }
         ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)surface->target_bitmap);
         ID2D1DeviceContext_BeginDraw(context);
 
@@ -586,9 +599,8 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_BeginDraw(IDCompositionSurface *i
             surface->has_clip = FALSE;
         }
 
-        /* Keep a reference for EndDraw to pop the clip */
+        /* EndDraw ends the draw on it and releases it. */
         surface->active_context = context;
-        ID2D1DeviceContext_AddRef(context);
 
         ID2D1DeviceContext_AddRef(context);  /* AddRef for caller (COM out-parameter) */
         *object = context;
@@ -661,8 +673,9 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_EndDraw(IDCompositionSurface *ifa
         return E_FAIL;
     }
 
-    /* Pop the dirty-rect clip before readback so the
-     * D2D1 command list is finalized correctly. */
+    /* End the Direct2D draw (cheap).  The expensive GPU→CPU readback (~1.3ms GPU
+     * sync stall) is deferred to the throttled present (issue 56) — below we only
+     * accumulate the dirty region into surface->pending_dirty. */
     if (surface->active_context)
     {
         if (surface->has_clip)
@@ -671,21 +684,16 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_EndDraw(IDCompositionSurface *ifa
             surface->has_clip = FALSE;
             TRACE("Popped dirty-rect clip on context %p.\n", surface->active_context);
         }
+        hr = ID2D1DeviceContext_EndDraw(surface->active_context, NULL, NULL);
+        if (FAILED(hr))
+            FIXME("ID2D1DeviceContext_EndDraw failed: %#lx.\n", hr);
+        /* The application may hold on to the context; the bitmap is ours. */
+        ID2D1DeviceContext_SetTarget(surface->active_context, NULL);
         ID2D1DeviceContext_Release(surface->active_context);
         surface->active_context = NULL;
     }
 
     surface->drawing = FALSE;
-
-    /* D2D command finalization must run per draw cycle (cheap, ~0us).  The expensive
-     * GPU→CPU readback (~1.3ms GPU sync stall) is deferred to the throttled present
-     * (issue 56) — here we only accumulate the dirty region into surface->pending_dirty. */
-    if (surface->d2d1_device && surface->persistent_context)
-    {
-        hr = ID2D1DeviceContext_EndDraw(surface->persistent_context, NULL, NULL);
-        if (FAILED(hr))
-            FIXME("ID2D1DeviceContext_EndDraw failed: %#lx.\n", hr);
-    }
 
     {
         RECT d;
@@ -3757,7 +3765,8 @@ struct dcomp_target
     BOOL prev_capture_valid;
     BOOL backdrop_settled;                /* backdrop_bits is final; captures no longer feed it (issue 421) */
     UINT comp_dc_generation;              /* how many comp DIBs this target has had (1 = the first) */
-    LONGLONG last_present_qpc;            /* QPC of last actual present — drives ~60 Hz coalescing (issue 56) */
+    LONGLONG last_present_qpc;            /* QPC of last actual present, 0 before the first */
+    LONGLONG next_present_qpc;            /* start of the next present slot — drives ~60 Hz coalescing (issues 56, 822) */
     BOOL foreign;                         /* target hwnd belongs to another process — no subclass, hook-driven compositing (issue 88) */
     BOOL present_layered;                 /* layered top-level without attributes: the rootless tree goes out through UpdateLayeredWindow (issue 433) */
     DWORD last_tree_composite_tick;       /* GetTickCount of last hook-driven tree composite (~60 Hz rate limit) */
@@ -3856,6 +3865,13 @@ struct dcomp_target
     DWORD last_blit_leaf_hash;
     BOOL last_blit_leaf_valid;
     RECT last_blit_clip_rc;               /* clip box of the last blit that really painted */
+    HRGN last_blit_clip_rgn;              /* its clip region, for clips that are more than a box (issue 830) */
+    BOOL last_blit_clip_rgn_valid;
+    /* What the last complete composite was made of (issue 830), see
+     * dcomp_target_idle(). */
+    UINT64 idle_sig;
+    BOOL idle_sig_valid;
+    DWORD idle_full_tick;                 /* GetTickCount of the last complete composite */
     HWND last_foreground;                 /* foreground window at the last timer composite */
     /* Target-side verification: the leaf hash proves our source is unchanged,
      * never that the window still shows what we delivered (issue 107). */
@@ -4015,6 +4031,8 @@ static ULONG STDMETHODCALLTYPE dcomp_target_Release(IDCompositionTarget *iface)
             list_remove(&target->all_entry);
         if (target->stack_clip)
             DeleteObject(target->stack_clip);
+        if (target->last_blit_clip_rgn)
+            DeleteObject(target->last_blit_clip_rgn);
         if (target->comp_bitmap)
         {
             SelectObject(target->comp_dc, NULL);
@@ -4907,6 +4925,19 @@ static BOOL dcomp_skip_unchanged(void)
     return dcomp_skip_unchanged_enabled > 0;
 }
 
+/* The cheap check before the composite of a timer tick, see dcomp_target_idle(). */
+static BOOL dcomp_idle_gate(void)
+{
+    static int cached = -1;
+
+    if (cached < 0)
+    {
+        const char *e = getenv("WINE_DCOMP_IDLE_GATE");
+        cached = (!e || atoi(e)) ? 1 : 0;
+    }
+    return cached > 0;
+}
+
 /* WINE_DCOMP_SETTLED_BACKDROP=0 restores the read-back of the window before
  * every composite (the behaviour before issue 421), for A/B measurements. */
 static int dcomp_settled_backdrop_enabled = -1;
@@ -5555,6 +5586,9 @@ static void dcomp_composite_leaf(struct dcomp_target *target, struct dcomp_compo
         {
             bits = (DWORD *)GetPropW(comp_wnd, WINE_DCOMP_COMP_BITS_PROP);
             dims = (ULONG_PTR)GetPropW(comp_wnd, WINE_DCOMP_COMP_SIZE_PROP);
+            /* Have the next frame announced (issue 830). */
+            if (dcomp_idle_gate() && GetPropW(comp_wnd, WINE_DCOMP_LEAF_TARGET_PROP) != target->hwnd)
+                SetPropW(comp_wnd, WINE_DCOMP_LEAF_TARGET_PROP, target->hwnd);
             /* Between two swapchains of one visual (see DCOMP_LEAF_ABSENT_HOLD_MS). */
             if (!bits || !dims)
                 target->walk_leaf_absent = TRUE;
@@ -7204,8 +7238,157 @@ static void dcomp_target_join_deliver_thread(struct dcomp_target *target)
     }
 }
 
+/* --- Ticks that have nothing to do (issue 830) ------------------------------
+ *
+ * The tree timer has to ask often, because Chromium does not commit when a leaf
+ * has a new frame (issue 164).  The answer is "nothing new" for most ticks, but
+ * finding that out used to take the complete composite: read the window back,
+ * hash it, blend all leaves, hash them, and then skip the blit.  Power BI
+ * Desktop keeps five views over each other, four of them covered completely,
+ * and paid 60 % of a core for it at rest, and as much again in the X server
+ * and the window manager.
+ *
+ * So ask for what the frame is made of first: the number of the last finished
+ * frame of every leaf, their placement, and the clip of the window.  While the
+ * window is visible the complete composite still runs every DCOMP_IDLE_FULL_MS,
+ * because only the read-back sees that it lost our pixels (issues 107 and 115).
+ * WINE_DCOMP_IDLE_GATE=0 runs it on every tick, for A/B measurements. */
+#define DCOMP_IDLE_FULL_MS 100
+
+/* The clip of a DC in client coordinates: the visible region of the window and
+ * the clip region selected on top of it. */
+static BOOL dcomp_dc_clip_region(HDC hdc, HRGN region)
+{
+    HRGN clip;
+    POINT org;
+
+    if (GetRandomRgn(hdc, region, SYSRGN) != 1 || !GetDCOrgEx(hdc, &org))
+        return FALSE;
+    OffsetRgn(region, -org.x, -org.y);
+    if (!(clip = CreateRectRgn(0, 0, 0, 0)))
+        return FALSE;
+    if (GetClipRgn(hdc, clip) == 1)
+        CombineRgn(region, region, clip, RGN_AND);
+    DeleteObject(clip);
+    return TRUE;
+}
+
+/* Is the clip exactly the one of the last blit?  The clip box is not enough for
+ * a complex region. */
+static BOOL dcomp_target_same_clip_region(struct dcomp_target *target, HDC hdc)
+{
+    HRGN now;
+    BOOL ret;
+
+    if (!target->last_blit_clip_rgn_valid || !(now = CreateRectRgn(0, 0, 0, 0)))
+        return FALSE;
+    ret = dcomp_dc_clip_region(hdc, now) && EqualRgn(now, target->last_blit_clip_rgn);
+    DeleteObject(now);
+    return ret;
+}
+
+/* Everything the leaves put into the frame, without reading a pixel.  FALSE if
+ * a leaf cannot say whether it has changed: surfaces, textures, and a swapchain
+ * between two generations.  Caller holds dcomp_content_cs. */
+static BOOL dcomp_visual_idle_signature(const struct dcomp_visual *visual, int base_x, int base_y,
+        float base_opacity, UINT64 *sig)
+{
+    int x = base_x + (int)visual->offset_x, y = base_y + (int)visual->offset_y;
+    float opacity = base_opacity * visual->opacity;
+    const struct dcomp_visual *child;
+
+    if (!visual->visible || opacity <= 0.0f)
+        return TRUE;
+    if (visual->surface_content || dcomp_visual_effective_texture((struct dcomp_visual *)visual))
+        return FALSE;
+    if (visual->content)
+    {
+        ULONG_PTR dims, seq;
+        WCHAR name[64];
+        HWND wnd;
+
+        swprintf(name, ARRAY_SIZE(name), WINE_DCOMP_WND_PROP_FMT, GetCurrentProcessId(), (UINT_PTR)visual->content);
+        if (!(wnd = (HWND)GetPropW(GetDesktopWindow(), name))
+                || !(seq = (ULONG_PTR)GetPropW(wnd, WINE_DCOMP_COMP_SEQ_PROP))
+                || !(dims = (ULONG_PTR)GetPropW(wnd, WINE_DCOMP_COMP_SIZE_PROP)))
+            return FALSE;
+        *sig = (*sig ^ (UINT_PTR)wnd) * 1099511628211ull;
+        *sig = (*sig ^ seq) * 1099511628211ull;
+        *sig = (*sig ^ dims) * 1099511628211ull;
+        *sig = (*sig ^ (UINT32)x) * 1099511628211ull;
+        *sig = (*sig ^ (UINT32)y) * 1099511628211ull;
+        *sig = (*sig ^ wine_dcomp_opacity_to_prop(opacity)) * 1099511628211ull;
+    }
+    for (child = visual->children; child; child = child->next_sibling)
+        if (!dcomp_visual_idle_signature(child, x, y, opacity, sig))
+            return FALSE;
+    return TRUE;
+}
+
+static BOOL dcomp_target_idle_signature(struct dcomp_target *target, struct dcomp_visual *root,
+        const RECT *rc, UINT64 *sig)
+{
+    const struct dcomp_visual *child;
+    BOOL ret = TRUE;
+
+    *sig = 14695981039346656037ull;
+    *sig = (*sig ^ (UINT32)rc->right) * 1099511628211ull;
+    *sig = (*sig ^ (UINT32)rc->bottom) * 1099511628211ull;
+    EnterCriticalSection(&dcomp_content_cs);
+    for (child = root->children; ret && child; child = child->next_sibling)
+        ret = dcomp_visual_idle_signature(child, (int)root->offset_x, (int)root->offset_y,
+                dcomp_visual_root_opacity(root), sig);
+    LeaveCriticalSection(&dcomp_content_cs);
+    return ret;
+}
+
+/* Would a complete composite for this tick leave everything as it is? */
+static BOOL dcomp_target_idle(struct dcomp_target *target, const RECT *rc, BOOL sig_valid, UINT64 sig)
+{
+    BOOL saved = FALSE, idle = FALSE;
+    RECT clip_rc, wr, tr = {0};
+    HWND top;
+    HDC hdc;
+    int clip;
+
+    if (!dcomp_idle_gate() || !dcomp_skip_unchanged() || dcomp_hud() || target->present_layered
+            || !target->comp_bits || target->comp_width != rc->right || target->comp_height != rc->bottom
+            || (dcomp_settled_backdrop() && !target->backdrop_settled)
+            || target->leaf_absent_tick)
+        return FALSE;
+
+    /* A target that moved owes the host the area it left. */
+    if (dcomp_host_restore() && target->last_blit_win_valid)
+    {
+        GetWindowRect(target->hwnd, &wr);
+        if ((top = GetAncestor(target->hwnd, GA_ROOT)))
+            GetWindowRect(top, &tr);
+        if (!EqualRect(&wr, &target->last_blit_win_rect) || !EqualRect(&tr, &target->last_blit_top_rect))
+            return FALSE;
+    }
+
+    if (!(hdc = dcomp_target_get_dc(target, &saved)))
+        return FALSE;
+    clip = GetClipBox(hdc, &clip_rc);
+    if (clip == NULLREGION)
+        /* Covered, and the composite that found out has done the bookkeeping.
+         * Nothing of ours is in the window, so there is nothing to repair. */
+        idle = target->hide_restore_clip == NULLREGION && !target->on_screen;
+    else if (clip != ERROR && sig_valid && target->idle_sig_valid && sig == target->idle_sig
+            && GetTickCount() - target->idle_full_tick < DCOMP_IDLE_FULL_MS
+            && target->last_blit_leaf_valid && target->on_screen
+            && EqualRect(&clip_rc, &target->last_blit_clip_rc)
+            && (clip == SIMPLEREGION || dcomp_target_same_clip_region(target, hdc))
+            && IsWindowVisible(target->hwnd) && GetForegroundWindow() == target->last_foreground)
+        idle = TRUE;
+    dcomp_target_release_dc(target, hdc, saved);
+    return idle;
+}
+
 static void dcomp_target_composite_tree(struct dcomp_target *target, BOOL from_timer)
 {
+    BOOL idle_sig_valid;
+    UINT64 idle_sig;
     struct dcomp_visual *root;
     RECT rc;
     HDC hdc;
@@ -7271,6 +7454,14 @@ static void dcomp_target_composite_tree(struct dcomp_target *target, BOOL from_t
      * left published from the route below the threshold would be drawn on top
      * of every present after this one, one frame of a tree that has moved on. */
     dcomp_target_retract_layer(target);
+
+    /* Before the walk reads the pixels: a frame that is finished during the
+     * walk has a new number and is picked up by the next tick. */
+    idle_sig_valid = dcomp_target_idle_signature(target, root, &rc, &idle_sig);
+    if (from_timer && dcomp_target_idle(target, &rc, idle_sig_valid, idle_sig))
+        return;
+    target->idle_full_tick = GetTickCount();
+    target->idle_sig_valid = FALSE;
 
     target->walk_leaf_absent = FALSE;
     EnterCriticalSection(&target->device->cs);
@@ -7482,17 +7673,23 @@ static void dcomp_target_composite_tree(struct dcomp_target *target, BOOL from_t
                 /* Skip only when nothing changed since the last blit that
                  * really painted: same leaf content AND same clip box — a
                  * grown clip exposes area the last blit never covered.
-                 * SIMPLEREGION only: with a complex region the bounding box
-                 * cannot prove the visible area is unchanged. */
-                else if (clip_out == SIMPLEREGION
-                        && target->walk_leaf_hash_valid && target->last_blit_leaf_valid
+                 * With a complex region the bounding box cannot prove that
+                 * the visible area is unchanged, compare the region then. */
+                else if (target->walk_leaf_hash_valid && target->last_blit_leaf_valid
                         && target->walk_leaf_hash == target->last_blit_leaf_hash
-                        && EqualRect(&clip_out_rc, &target->last_blit_clip_rc))
+                        && EqualRect(&clip_out_rc, &target->last_blit_clip_rc)
+                        && (clip_out == SIMPLEREGION || (clip_out == COMPLEXREGION
+                        && dcomp_idle_gate() && dcomp_target_same_clip_region(target, hdc))))
                     skip_same = TRUE;
             }
 
             if (!skip_same)
+            {
                 blt_out = BitBlt(hdc, 0, 0, rc.right, rc.bottom, target->comp_dc, 0, 0, SRCCOPY);
+                if (target->last_blit_clip_rgn || (target->last_blit_clip_rgn = CreateRectRgn(0, 0, 0, 0)))
+                    target->last_blit_clip_rgn_valid = blt_out
+                            && dcomp_dc_clip_region(hdc, target->last_blit_clip_rgn);
+            }
             else
                 TRACE("issue-99 skip-unchanged: target %p hwnd %p %ux%u clip %d.\n",
                         target, target->hwnd, target->comp_width, target->comp_height, clip_out);
@@ -7564,6 +7761,11 @@ static void dcomp_target_composite_tree(struct dcomp_target *target, BOOL from_t
             target->last_blit_leaf_valid = FALSE;
             target->on_screen = FALSE;
         }
+
+        /* The window shows this frame now, or did already. */
+        target->idle_sig = idle_sig;
+        target->idle_sig_valid = idle_sig_valid && target->walk_leaf_hash_valid && target->last_blit_leaf_valid
+                && target->walk_leaf_hash == target->last_blit_leaf_hash;
 
         /* Hand the area back to the host exactly once per visible->hidden
          * transition — the pixels we blitted stay behind in the shared
@@ -7639,6 +7841,55 @@ static void dcomp_target_composite_tree(struct dcomp_target *target, BOOL from_t
 
 #define DCOMP_COALESCE_TIMER  ((UINT_PTR)0xDC0FFEE1)
 #define DCOMP_FRAME_MS        15u   /* ~66 Hz present cap (issue 56) */
+
+/* Measurement dial (issue 822): WINE_DCOMP_PRESENT_SLOT=0 counts the 15 ms from
+ * the end of the previous present again. */
+static BOOL dcomp_present_slots(void)
+{
+    static int cached = -1;
+
+    if (cached < 0)
+    {
+        const char *e = getenv("WINE_DCOMP_PRESENT_SLOT");
+
+        cached = (e && !atoi(e)) ? 0 : 1;
+    }
+    return cached;
+}
+
+/* A present that ran from start to end took a slot: set the start of the next one.
+ *
+ * The slots follow each other at DCOMP_FRAME_MS, counted from slot to slot and not from
+ * the end of the present.  Counted from there, the cost of the present came on top of the
+ * 15 ms, and an application drawing at 60 Hz (16.7 ms) found every second frame inside the
+ * window: it was shown at 30 Hz (issue 822).  A present that comes up to one slot late
+ * keeps the schedule, so jitter around 60 Hz loses no frame either.  Forced full presents
+ * do not wait for their slot; they start the schedule anew instead of moving it ahead.
+ *
+ * The pause after a present is at least as long as the present was, which leaves the
+ * window's thread half of its time when readback and blit are slow. */
+static void dcomp_target_advance_slot(struct dcomp_target *target, LONGLONG start, LONGLONG end)
+{
+    LONGLONG period = dcomp_qpc_freq() * DCOMP_FRAME_MS / 1000;
+    LONGLONG next = target->next_present_qpc + period;
+
+    if (!dcomp_present_slots())
+        next = end + period;
+    else
+    {
+        if (next <= start || next > start + period) next = start + period;
+        if (next < end + (end - start)) next = end + (end - start);
+    }
+    target->next_present_qpc = next;
+}
+
+/* Milliseconds until the next present slot, rounded up; 0 when it has begun. */
+static UINT dcomp_target_slot_delay(const struct dcomp_target *target, LONGLONG now)
+{
+    LONGLONG freq = dcomp_qpc_freq(), left = target->next_present_qpc - now;
+
+    return left > 0 ? (left * 1000 + freq - 1) / freq : 0;
+}
 
 /* Read back region [l,r)x[t,b) of the GPU render target into surface->bits.  Split out of
  * EndDraw and deferred to the throttled present (issue 56): the GPU→CPU Map forces a
@@ -8183,6 +8434,7 @@ static void dcomp_target_flush_present(struct dcomp_target *target, struct dcomp
 {
     BOOL present_dirty = surface->has_pending && !target->root_visual->children
                       && !target->comp_needs_full_present;
+    LONGLONG start = dcomp_qpc_now();
     LONG l, t, r, b;
 
     if (present_dirty)
@@ -8229,6 +8481,7 @@ static void dcomp_target_flush_present(struct dcomp_target *target, struct dcomp
     dcomp_target_present_region(target, surface, l, t, r, b, present_dirty);
     target->comp_needs_full_present = FALSE;
     target->last_present_qpc = dcomp_qpc_now();
+    dcomp_target_advance_slot(target, start, target->last_present_qpc);
 }
 
 /* Move a target's tree to `now' -- taking pending animations over when this
@@ -8383,6 +8636,12 @@ static LRESULT CALLBACK dcomp_target_wndproc(HWND hwnd, UINT msg, WPARAM wparam,
             return 0;
         }
         break;
+
+    case WM_WINE_DCOMP_LEAF_FRAME:
+        /* A leaf has a finished frame (issue 830): the tick of the tree timer,
+         * now instead of up to a period later. */
+        dcomp_target_composite_tree(target, TRUE);
+        return 0;
 
     case WM_WINE_DCOMP_COMMIT_COMPOSITE:
         /* A Commit() from another thread handed its composite over (issue 248). */
@@ -8561,6 +8820,7 @@ static HRESULT STDMETHODCALLTYPE dcomp_device_Commit(IDCompositionDevice *iface)
     {
         struct dcomp_surface *surface;
         LONGLONG now = dcomp_qpc_now();
+        UINT delay;
 
         /* Animations bound since the last Commit begin now, running ones move
          * to now, and on a root that presents only from here a timer keeps
@@ -8608,9 +8868,9 @@ static HRESULT STDMETHODCALLTYPE dcomp_device_Commit(IDCompositionDevice *iface)
          * trailing flush guaranteeing the final frame.  Forced full presents (first frame /
          * DIB recreate) always go through. */
         if (!target->comp_needs_full_present && target->last_present_qpc
-                && (now - target->last_present_qpc) * 1000 / dcomp_qpc_freq() < DCOMP_FRAME_MS)
+                && (delay = dcomp_target_slot_delay(target, now)))
         {
-            SetTimer(target->hwnd, DCOMP_COALESCE_TIMER, DCOMP_FRAME_MS, NULL);
+            SetTimer(target->hwnd, DCOMP_COALESCE_TIMER, dcomp_present_slots() ? delay : DCOMP_FRAME_MS, NULL);
             continue;
         }
 

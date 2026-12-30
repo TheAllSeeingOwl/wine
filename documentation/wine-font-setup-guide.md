@@ -15,6 +15,9 @@ scripts/wine-font-setup.sh --prefix ~/.wine --check
 scripts/wine-font-setup.sh --prefix ~/.wine --segoe-from /path/to/Windows/Fonts
 ```
 
+Release builds newer than `build-11.0-1693-g68fff8c164` have the script in `bin/`, where it uses the
+Wine next to it. In the source tree it uses the `wine` of `PATH`; name another one with `--wine`.
+
 The last form also installs Segoe UI, and Malgun Gothic for FL Studio's flat sign,
 from a copy you provide (section 2b).
 
@@ -122,15 +125,22 @@ with its own defaults.
 
 Neither route covers **Segoe UI** — there is no package and no winetricks verb
 for it. Section 2b describes what depends on it and how `--segoe-from` installs it.
+While the family is missing, the script points it at Wine's Tahoma in the
+`FontSubstitutes` key, so that a lookup by name succeeds: TX16Wx throws on a miss and
+leaves its editor empty (giang17/wine issue 53). Tahoma runs as wide as Segoe UI (0.999
+of its width over four interface strings). A later run with the genuine family in the
+prefix removes the entry, because the font enumeration of GDI follows it before it looks
+for the family, and the system UI font would stay at Tahoma. The entry does not replace
+the genuine family for Cubase 15 and Nuendo 15; that was not tested.
 
 ### Consolas
 
 Consolas is not one of the MS Core Fonts, so a prefix with the complete set still
-lacks it. iZotope Neutron 3 and 4 crash while opening their window then, with a read
-at address `0x10` right after a failed lookup of `C:\windows\Fonts\Consolas.ttf`
-(Neutron 3: giang17/wine issue 51; Neutron 4, which goes through the values under the
-`Fonts` key first: WineHQ bug 50847 comment 9). Neutron 5 Elements 5.3.0 opens
-without Consolas.
+lacks it. iZotope Neutron 3 and Neutron 4.3.0 crash while opening their window then, with
+a read at address `0x10` right after a failed lookup of `C:\windows\Fonts\Consolas.ttf`
+(Neutron 3: giang17/wine issue 51; Neutron 4.3.0, which goes through the values under the
+`Fonts` key first: WineHQ bug 50847 comment 9). Neutron 4.6.0 (reported in the same issue)
+and Neutron 5 Elements 5.3.0 open without Consolas.
 
 `wine-font-setup.sh` copies DejaVu Sans Mono to `C:\windows\Fonts\Consolas.ttf`,
 registers it as `Consolas (TrueType)` and adds the family substitute `Consolas` ->

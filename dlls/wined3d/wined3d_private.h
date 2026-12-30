@@ -4134,6 +4134,7 @@ struct wined3d_swapchain
     struct wined3d_swapchain_state state;
     HWND win_handle;
     HDC dc;
+    DWORD dc_clip_style; /* WS_CLIPCHILDREN and WS_CLIPSIBLINGS of win_handle when dc was retrieved */
 
     /* DComp dirty rect tracking for Present1.
      * present_dirty_rects[] is the client-side "pending" buffer written by
@@ -4164,6 +4165,14 @@ struct wined3d_swapchain
     DWORD *comp_bits;
     unsigned int comp_width;
     unsigned int comp_height;
+
+    /* The last finished frame of the composition buffer, same size.  This is
+     * the one the window property names: comp_dc holds parts of a frame while
+     * a present composes it. */
+    HDC shown_dc;
+    HBITMAP shown_bitmap;
+    HGDIOBJ shown_old_bitmap;
+    DWORD *shown_bits;
 
     /* Per-visual surface buffer (persistent, separate from comp_buffer) */
     DWORD *surface_bits;

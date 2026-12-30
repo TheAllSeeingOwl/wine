@@ -53,6 +53,8 @@ struct cache_key
     /* A strike and an outline of the same glyph at the same size differ in
      * content, so they cannot share a cache entry. */
     unsigned short no_bitmap;
+    /* An aliased bitmap has 1 bit per pixel and another pitch. */
+    unsigned short aliased;
 };
 
 struct cache_entry
@@ -255,7 +257,7 @@ static HRESULT dwrite_fontface_get_glyph_bitmap(struct dwrite_fontface *fontface
         BOOL lcd, BOOL no_bitmap, unsigned int *is_1bpp, struct dwrite_glyphbitmap *bitmap)
 {
     struct cache_key key = { .size = bitmap->emsize, .glyph = bitmap->glyph, .mode = DWRITE_MEASURING_MODE_NATURAL,
-            .lcd = !!lcd, .no_bitmap = !!no_bitmap };
+            .lcd = !!lcd, .no_bitmap = !!no_bitmap, .aliased = rendering_mode == DWRITE_RENDERING_MODE1_ALIASED };
     struct get_glyph_bitmap_params params;
     const RECT *bbox = &bitmap->bbox;
     unsigned int bitmap_size, _1bpp;
@@ -320,6 +322,7 @@ static int fontface_cache_compare(const void *k, const struct wine_rb_entry *e)
     if (key->mode != key2->mode) return (int)key->mode - (int)key2->mode;
     if (key->lcd != key2->lcd) return (int)key->lcd - (int)key2->lcd;
     if (key->no_bitmap != key2->no_bitmap) return (int)key->no_bitmap - (int)key2->no_bitmap;
+    if (key->aliased != key2->aliased) return (int)key->aliased - (int)key2->aliased;
     return 0;
 }
 
@@ -996,13 +999,13 @@ static ULONG WINAPI dwritefontface_Release(IDWriteFontFace5 *iface)
     {
         UINT32 i;
 
+        factory_lock(fontface->factory);
         if (fontface->cached)
         {
-            factory_lock(fontface->factory);
             list_remove(&fontface->cached->entry);
-            factory_unlock(fontface->factory);
             free(fontface->cached);
         }
+        factory_unlock(fontface->factory);
 
         /* Hand the glyph cache to the factory while the font file reference is
          * still valid - it is the key the next fontface looks it up by. */
@@ -2358,13 +2361,12 @@ static HRESULT get_fontface_from_font(struct dwrite_font *font, IDWriteFontFace5
 {
     struct dwrite_font_data *data = font->data;
     struct fontface_desc desc;
-    struct list *cached_list;
     HRESULT hr;
 
     *fontface = NULL;
 
     hr = factory_get_cached_fontface(font->family->collection->factory, &data->file, data->face_index,
-            font->data->simulations, &cached_list, &IID_IDWriteFontFace4, (void **)fontface);
+            font->data->simulations, &IID_IDWriteFontFace4, (void **)fontface);
     if (hr == S_OK)
         return hr;
 
@@ -2377,7 +2379,7 @@ static HRESULT get_fontface_from_font(struct dwrite_font *font, IDWriteFontFace5
     desc.index = data->face_index;
     desc.simulations = data->simulations;
     desc.font_data = data;
-    hr = create_fontface(&desc, cached_list, fontface);
+    hr = create_fontface(&desc, fontface);
 
     IDWriteFontFileStream_Release(desc.stream);
     return hr;
@@ -5404,7 +5406,7 @@ static UINT64 dwrite_fontface_get_font_object(struct dwrite_fontface *fontface)
 {
     struct create_font_object_params create_params;
     struct release_font_object_params release_params;
-    UINT64 font_object, size;
+    UINT64 font_object = 0, size;
     const void *data_ptr;
     void *data_context;
 
@@ -5442,7 +5444,7 @@ static UINT64 dwrite_fontface_get_font_object(struct dwrite_fontface *fontface)
     return fontface->font_object;
 }
 
-HRESULT create_fontface(const struct fontface_desc *desc, struct list *cached_list, IDWriteFontFace5 **ret)
+HRESULT create_fontface(const struct fontface_desc *desc, IDWriteFontFace5 **ret)
 {
     struct file_stream_desc stream_desc;
     struct dwrite_font_data *font_data;
@@ -5533,8 +5535,12 @@ HRESULT create_fontface(const struct fontface_desc *desc, struct list *cached_li
     IDWriteFontFileStream_AddRef(fontface->cmap.stream);
     release_font_data(font_data);
 
-    fontface->cached = factory_cache_fontface(fontface->factory, cached_list, &fontface->IDWriteFontFace5_iface);
     fontface->get_font_object = dwrite_fontface_get_font_object;
+
+    /* Other threads can use the fontface from here on. */
+    factory_lock(fontface->factory);
+    fontface->cached = factory_cache_fontface(fontface->factory, &fontface->IDWriteFontFace5_iface);
+    factory_unlock(fontface->factory);
 
     *ret = &fontface->IDWriteFontFace5_iface;
 
