@@ -9,6 +9,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 A version such as 11.0-1610.1 is the giang17/wine release that the Nix flake
 installs, 11.0-1610, and the number of our own version on top of it.
 
+## [11.0-1713.1] - 2026-12-31
+
+### Removed
+
+- The flake no longer includes SDL2. Wine reads game controllers with udev
+  instead, so some gamepads may get another button layout.
+- The flake no longer changes the header of `rundll32.exe`. giang17/wine declares
+  Windows 10 there itself now.
+
+### Fixed
+
+- The services `winebus` and `wineusb`, which give programs access to USB and
+  HID devices, didn't start on systems with another PipeWire version than the
+  flake. SDL2 couldn't load SDL3 there and ended the process.
+
 ## [11.0-1610.2] - 2026-12-26
 
 ### Changed

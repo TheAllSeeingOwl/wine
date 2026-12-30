@@ -11,8 +11,8 @@
 
       # The giang17/wine release that is installed, and our own version: the number of that
       # release and a counter for our changes, which starts at 1 again with every release.
-      release = "11.0-1610-gab789f48aa";
-      version = "11.0-1610.2";
+      release = "11.0-1713-g122703699f";
+      version = "11.0-1713.1";
       tarName = "wine-d2d1-dcomp-${release}";
 
       # The Wayland driver, built from this tree: unlike the release's it leaves title bars
@@ -51,37 +51,21 @@
         stripDebugList = [ "." ];
       };
 
-      # The release tarball, unmodified except for rundll32's PE header and the Wayland
-      # driver (see installPhase).
+      # The release tarball, unmodified except for the Wayland driver.
       unwrapped = pkgs.stdenvNoCC.mkDerivation {
         pname = "wine-d2d1-dcomp-unwrapped";
         version = release;
         src = pkgs.fetchurl {
           url = "https://github.com/giang17/wine/releases/download/build-${release}/${tarName}-x86_64.tar.xz";
-          # Same digest as the release's .sha256 file (c707dc4b...327a).
-          hash = "sha256-xwfcS4TfvGmBTvY2O87JtzPgHi0Pub2hdrx16ZN7Mno=";
+          # Same digest as the release's .sha256 file (0c38ee81...c69b).
+          hash = "sha256-DDjugcnQVKbkRqOVKCDt7sZwx7a9E3QU7ufZ8pH7xps=";
         };
-        nativeBuildInputs = [ pkgs.perl ];
         dontConfigure = true;
         dontBuild = true;
         dontFixup = true;
         installPhase = ''
           mkdir -p $out
           cp -a . $out
-
-          # GetVersionEx() reports 6.2 to programs that don't declare Windows 10 support.
-          # .NET MSI custom actions run in rundll32, so installers that check for Windows
-          # 10 there abort (PACE License Support 6). Declare it through the PE header's
-          # OS version (4.0 -> 10.0), which kernelbase's init_current_version() honours.
-          for arch in x86_64 i386; do
-            f=$out/lib/wine/$arch-windows/rundll32.exe
-            chmod u+w "$f"
-            perl -0777 -pi -e '
-              $o = unpack("V", substr($_, 0x3c, 4)) + 0x40;
-              substr($_, $o, 4) eq pack("v2", 4, 0) or die "unexpected OS version in $ARGV\n";
-              substr($_, $o, 4) = pack("v2", 10, 0);
-            ' "$f"
-          done
 
           install -m755 ${waylandDriver}/winewayland.so $out/lib/wine/x86_64-unix/winewayland.so
         '';
@@ -91,6 +75,9 @@
         name = "wine-d2d1-dcomp-fhs";
         # NEEDED entries of the release plus the libs Wine dlopen()s.
         # WoW64 build (no i386-unix), so no 32-bit libs.
+        # Without SDL2: nixpkgs has sdl2-compat, which aborts and takes winebus down when
+        # SDL3 can't be loaded, e.g. because LD_LIBRARY_PATH has another PipeWire version.
+        # Wine reads the input devices with udev instead.
         targetPkgs =
           pkgs: with pkgs; [
             alsa-lib
@@ -127,7 +114,6 @@
             gnutls
             libkrb5
             unixodbc
-            SDL2
             vulkan-loader
           ];
         profile = ''
